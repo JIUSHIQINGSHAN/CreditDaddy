@@ -19,17 +19,51 @@ import { fetchTraeQuota, checkinTrae, verifyTraeAccount } from './traeClient.js'
 /** Trae 国际账号判定：provider trae-intl 或旧线账号带 isIntl 标记（浏览器 OAuth / 本机导入都落这个键） */
 const isTraeIntl = (account) => account?.provider === 'trae-intl' || Boolean(account?.meta?.isIntl);
 import { fetchMiniMaxQuota, checkinMiniMax, verifyMiniMaxAccount } from './minimaxClient.js';
-import { fetchDoubaoStatus, checkinDoubao } from './doubaoClient.js';
+import { fetchDoubaoStatus, checkinDoubao, resolveDoubaoDevice } from './doubaoClient.js';
+import { extractDoubaoUid } from './doubaoLocal.js';
 import { checkinLingxi, fetchLingxiQuota } from './lingxiClient.js';
 import { checkinMeoo, fetchMeooQuota } from './meooClient.js';
 import { checkinDumate, fetchDumateQuota } from './dumateClient.js';
+import { checkinAutoclaw, fetchAutoclawQuotaForAccount, verifyAutoclawAccount } from './autoclawClient.js';
 import { fetchLoomyQuota, verifyLoomyAccount } from './loomyClient.js';
+import { fetchUserinfo as fetchQwenworkUserinfo, fetchQuotaUsage as fetchQwenworkQuota } from './qwenworkClient.js';
+import { checkinQuwork, fetchQuworkQuota, verifyQuworkAccount } from './quworkClient.js';
 /** 从 userinfo 响应中挑一个可读的显示名 */
 export function displayNameFrom(ui) {
   const pick = [ui?.nickname, ui?.name, ui?.username, ui?.email]
     .map((v) => (typeof v === 'string' ? v.trim() : ''))
     .find(Boolean);
   return pick || null;
+}
+
+/**
+ * 千问办公 account-context → 统一积分结构。个人版是积分余额制（quota.total/used 常为
+ * null，remaining = 剩余积分，实测 899.99）：一条余额行，
+ * 套餐名（个人基础版等）挂 plan 字段给额度卡副标题用。
+ * biz/团队账号 remaining 可能为 null 而 total/used 有值——按 10R 同接口口径用
+ * total-used 兜底，别把 800 积分算成 0 并误判「已用尽」。
+ */
+export function normalizeQwenworkQuota(data) {
+  const q = data?.quota || {};
+  const plan = data?.plan || null;
+  const total = Number(q.total);
+  const used = Number(q.used);
+  // 先显式判 null/undefined 再看数字——Number(null) 是 0 且 finite，直接 Number.isFinite
+  // 会把显式 null 当成真 0
+  const balance = q.remaining !== null && q.remaining !== undefined && Number.isFinite(Number(q.remaining))
+    ? Number(q.remaining)
+    : Number.isFinite(total) && total > 0 ? Math.max(0, total - (Number.isFinite(used) ? used : 0))
+    : 0;
+  const parts = [{ name: '积分余额', total: balance, used: 0, remaining: balance }];
+  return {
+    unit: '积分',
+    plan: plan?.name || null,
+    total: balance,
+    used: 0,
+    remaining: balance,
+    parts,
+    exceeded: Boolean(q.exceeded) || balance <= 0,
+  };
 }
 
 /** Qoder /api/v2/quota/usage → 统一积分结构；detail 为网页端逐资源包明细（可选，已按 uid 校验） */
@@ -92,14 +126,14 @@ async function qoderWebDetail(account, ctx = {}) {
     const d = await fetchUsageDetail(account);
     if (!d) return null;
     if (account.uid && d.user_id && d.user_id !== account.uid) {
-      ctx.log?.('网页会话与账号不匹配，忽略资源包明细');
+      ctx.log?.('账号会话与账号不匹配，忽略资源包明细');
       return null;
     }
     return d;
   } catch (e) {
     if (e.auth) {
       await clearQoderWebSession(account, ctx);
-      ctx.log?.('Qoder 网页会话已失效，无法显示逐资源包明细（面板里重新登录一次即可）');
+      ctx.log?.('Qoder 账号会话已失效，无法显示逐资源包明细（面板里重新登录一次即可）');
     }
     return null;
   }
@@ -130,6 +164,16 @@ const PRODUCTS = {
       return { name: displayNameFrom(ui), uid: typeof ui?.id === 'string' ? ui.id : null, email: ui?.email || null };
     },
   },
+  // 千问办公：双线同构（gateway.qwenwork.ai / .cn），资料与配额都从 account-context 一次取全。
+  // 无签到口径（个人版积分靠订阅/活动发放，没找到稳定的每日领取端点），调度器自动跳过。
+  qwenwork: {
+    label: '千问办公',
+    quota: async (account) => normalizeQwenworkQuota(await fetchQwenworkQuota(account)),
+    verify: async (account) => {
+      const ui = await fetchQwenworkUserinfo(account);
+      return { name: displayNameFrom(ui), uid: typeof ui?.id === 'string' ? ui.id : null, email: ui?.email || null };
+    },
+  },
   workbuddy: {
     label: 'WorkBuddy',
     // 国内版走 billing daily-checkin 签到；国际版无签到动作（原「活跃领取」线已删——
@@ -153,7 +197,7 @@ const PRODUCTS = {
   },
   mirasim: {
     label: 'mirasim',
-    // 无 checkin：mirasim 额度按 5h/7d 滚动窗口分配，不设签到。
+    // 无 checkin：mirasim 现行额度是「个人额度按笔有效期 + 空间额度按成员分配」，无每日签到动作。
     // token 约 1 小时过期：quota 内部 401 时自动用 refreshToken 续期，
     // ctx.onRefresh（refreshContext）回写账号库后，这里再把新凭据同步回 setting.json（若该账号是客户端当前登录）。
     quota: async (account, ctx = {}) => {
@@ -220,10 +264,11 @@ const PRODUCTS = {
     // 网页会话捕获线（issue #32）：凭据是 doubao.com 会话 cookie（meta.cookieSiteSession.cookie）。
     // 每日签到 +200 额度（服务端幂等）；「额度」= 活动累计获得点数（progress.total_amount），
     // 与其他产品线的套餐/积分口径不同，面板以独立产品页呈现。
-    checkin: (account) => checkinDoubao(account),
+    checkin: (account, ctx = {}) => checkinDoubao(account, ctx),
     quota: async (account) => {
-      const cookie = account.meta?.cookieSiteSession?.cookie;
-      const st = await fetchDoubaoStatus(cookie);
+      const cookie = account.meta?.cookieSiteSession?.cookie || account.token || account.cookie;
+      const uid = extractDoubaoUid(cookie) || account.uid || '';
+      const st = await fetchDoubaoStatus(cookie, uid, resolveDoubaoDevice(account));
       if (!st.auth) {
         const e = new Error('豆包会话已失效，请重新登录捕获');
         e.auth = true;
@@ -294,6 +339,34 @@ const PRODUCTS = {
     label: '讯飞 Loomy',
     quota: (account) => fetchLoomyQuota(account),
     verify: (account) => verifyLoomyAccount(account),
+  },
+  // croli（Croli）已于 2026-11-28 下架：上游 ds.croli.net 余额接口频繁 newapi_unavailable
+  // （凭据有效也读不到积分，同日两次「积分读取失败」），线留不住。PRODUCTS 摘除后
+  // productImpl('croli') 为 undefined——daemon 额度路由回 410、签到轮自动跳过、
+  // 10Router 同步映射一并摘除；constants.js productOf 保留 croli 映射，
+  // 账号库里已有的 croli 记录继续按同产品展示（不落入兜底 qoder、不删数据）。
+  quwork: {
+    label: 'QuWork',
+    // QuWork（人人租 QurWork 桌面端同账号体系，quwork.cn）：凭据线=本机导入（明文
+    // SQLite auth_session 收割，客户端是单会话表、CD 只读不写回，不做切换）。
+    // 每日签到领积分（status 门控，10R quworkClaimDailyReward 同款纪律：never blind-fire）；
+    // 额度 = points_entitlement.total_points 积分余额；邀请码获取/填写走 /api/user/activate。
+    // accessToken 过期由 checkin 内部 /api/user/refresh 续期并经 ctx.onRefresh 回写。
+    // 无浏览器登录线：短信登录需阿里云滑块验证码，CD 不做（10R 也只在原生 modal 里做）。
+    checkin: (account, ctx) => checkinQuwork(account, ctx),
+    quota: (account) => fetchQuworkQuota(account),
+    verify: (account) => verifyQuworkAccount(account),
+  },
+  // AutoClaw（智谱澳龙 / AutoGLM 桌面端）：国际版 autoclaw（Z.AI OAuth）+ 国内版 autoclaw-cn
+  // （+86 短信码）两套独立账号体系，一个产品页。凭据 = 账号 JWT（access 约 24h）+ 轮换 rt。
+  // 签到 = task-complete 领取每日签到积分（服务端幂等）；额度 = 纯积分账面（无总量无重置窗，
+  // 读不到就报错，绝不报 0）。刷新纪律见 autoclawClient.js 文件头：本机快照优先、CD 只兜底代刷。
+  // 整条线只读收割本机 auth.json，不做换号（switchTo 固定报错给指引）。
+  autoclaw: {
+    label: 'AutoClaw',
+    checkin: (account, ctx) => checkinAutoclaw(account, ctx),
+    quota: (account, ctx) => fetchAutoclawQuotaForAccount(account, ctx),
+    verify: (account) => verifyAutoclawAccount(account),
   },
   // 码道 CodeArts（issue #40）已于 2026-10-30 撤下：华为云控制台会话受闲置超时 +
   // WAF 指印绑定，本机无法续期，实测当日内即失效，无法支撑每日定时签到。详见

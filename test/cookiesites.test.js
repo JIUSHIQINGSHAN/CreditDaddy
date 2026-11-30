@@ -512,15 +512,29 @@ test('推送循环为 meoo 账号保鲜快照：有效会话落余额+grants+探
       return new Response('{}', { status: 404 });
     };
     const { runQuotaPush } = await import('../src/externalQuota.js');
+    // persistLive / probeMark 是 fire-and-forget 串行队列（withAccounts 队列 + 动态 import），
+    // 固定 sleep(300) 在全量并发/高负载下会偶发不够（1.8.5 打包轮实测挂过两次）：
+    // 改成有界轮询——落库完成即返回，超时才按原断言失败。
+    const waitFor = async (pred, ms = 5000) => {
+      const deadline = Date.now() + ms;
+      for (;;) {
+        const v = await pred();
+        if (v) return v;
+        if (Date.now() > deadline) return null;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    };
     // 活号轮（fake 返回有效权益）
     const fakeOk = async () => new Response(JSON.stringify({
       success: true,
       data: { userPointInfo: { account: { availableBalance: 78983 }, activeGrants: [{ source: 'DAILY_LOGIN', total: 100, remaining: 60, expireAt: '2026-11-25T00:00:00Z' }] }, planCode: 'FREE' },
     }), { status: 200 });
     await runQuotaPush({ endpoint: 'http://127.0.0.1:1', key: 'x', accounts: await store.loadAccounts(), fetchImpl: fakeOk });
-    await new Promise((r) => setTimeout(r, 300));
-    const okRow = (await store.loadAccounts()).find((x) => x.id === 'm-ok');
-    assert.equal(okRow.meta.quotaSnapshot.total, 78983, '活号快照被保鲜更新（500 → 78983）');
+    const okRow = await waitFor(async () => {
+      const row = (await store.loadAccounts()).find((x) => x.id === 'm-ok');
+      return row?.meta?.quotaSnapshot?.total === 78983 && row?.meta?.lastProbe?.ok === true ? row : null;
+    }, 5000);
+    assert.ok(okRow, '活号快照被保鲜更新（500 → 78983，5s 内落库）');
     assert.equal(Boolean(okRow.meta.meooGrants), true, 'grants 明细随保鲜落盘');
     assert.equal(okRow.meta.lastProbe?.ok, true, '探活转绿');
     assert.notEqual(okRow.meta.quotaSnapshot.at, oldAt, '快照时间戳刷新');
@@ -529,12 +543,35 @@ test('推送循环为 meoo 账号保鲜快照：有效会话落余额+grants+探
     const fake401 = async () => new Response(JSON.stringify({ errCode: 'NEED_LOGIN' }), { status: 401 });
     await store.saveAccounts([{ id: 'm-dead2', provider: 'meoo', name: 'Meoo 死号2', meta: { cookieSiteId: 'meoo', cookieSiteSession: { cookie: 'dead=1' }, quotaSnapshot: { used: 0, total: 500, at: oldAt } } }]);
     await runQuotaPush({ endpoint: 'http://127.0.0.1:1', key: 'x', accounts: await store.loadAccounts(), fetchImpl: fake401 });
-    await new Promise((r) => setTimeout(r, 300));
-    const deadRow = (await store.loadAccounts()).find((x) => x.id === 'm-dead2');
-    assert.equal(deadRow.meta.lastProbe?.ok, false, '死号探活转红');
+    const deadRow = await waitFor(async () => {
+      const row = (await store.loadAccounts()).find((x) => x.id === 'm-dead2');
+      return row?.meta?.lastProbe?.ok === false ? row : null;
+    }, 5000);
+    assert.ok(deadRow, '死号探活转红（5s 内落库）');
     assert.equal(deadRow.meta.quotaSnapshot.total, 500, '死号快照不被触碰（保留旧数字）');
   } finally {
     process.env.CREDITDADDY_HOME = savedHome;
     await fs.rm(home, { recursive: true, force: true });
   }
+});
+
+// ── meoo 登录窗邀请码池（2026-11-20 用户提案：登录落地页随机轮换维护者邀请码）──
+
+test('meoo 站点配置 loginUrls 邀请码池：3 条合法 https 同源链接，loginUrl 保留为无参回退', async () => {
+  const { COOKIE_SITES } = await import('../src/cookieSites.js');
+  const meoo = COOKIE_SITES.find((s) => s.id === 'meoo');
+  assert.ok(meoo, 'meoo 站点存在');
+  assert.equal(Array.isArray(meoo.loginUrls), true, 'loginUrls 是数组');
+  assert.equal(meoo.loginUrls.length, 3, '邀请码池 3 条');
+  for (const u of meoo.loginUrls) {
+    assert.ok(u.startsWith('https://meoo.com/?inviteCode='), '落地页必须带 inviteCode 参数：' + u);
+    const id = new URL(u).searchParams.get('inviteCode');
+    assert.match(id, /^[A-Za-z0-9]{8}$/, '邀请码为 8 位字母数字：' + id);
+  }
+  const codes = new Set(meoo.loginUrls.map((u) => new URL(u).searchParams.get('inviteCode')));
+  assert.equal(codes.size, 3, '三个邀请码互不重复');
+  assert.equal(meoo.loginUrl, 'https://meoo.com', 'loginUrl 保留无参形态（siteForLoginUrl 前缀匹配回退）');
+  // siteForLoginUrl 对带 inviteCode 的落地 URL 仍识别为 meoo（收割时按窗口 URL 找站点）
+  const { siteForLoginUrl } = await import('../src/cookieSites.js');
+  assert.equal(siteForLoginUrl(meoo.loginUrls[0])?.id, 'meoo', '带 inviteCode 的 URL 仍识别为 meoo');
 });

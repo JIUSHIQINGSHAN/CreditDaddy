@@ -24,7 +24,7 @@ import tls from 'node:tls';
 import { PassThrough } from 'node:stream';
 import { execFile } from 'node:child_process';
 import { FETCH_TIMEOUT_MS } from './constants.js';
-import { defaultSecret, safeDecrypt } from './zcrypto.js';
+import { defaultSecret, safeDecrypt, decryptJsonOpt } from './zcrypto.js';
 import { ensureVirtualDeviceMid } from './zcodeLocal.js';
 
 const QUOTA_LIMIT_URL = 'https://open.bigmodel.cn/api/monitor/usage/quota/limit';
@@ -76,9 +76,65 @@ export function zcodeAppVersion() {
 /** 启动时预热版本探测（调度器调用），首个真实请求前缓存即可就绪 */
 export function warmZcodeAppVersion() {
   zcodeAppVersion().catch(() => {});
+  zcodePlanVersion().catch(() => {});
 }
 /** 测试用：重置版本探测缓存 */
 export function _resetAppVersionCache(v) { appVersionCache = v || null; appVersionPromise = null; }
+
+// ── plan 补全端点的版本指纹（与 billing 链的三段版本是两套口径，别混用）──
+// 实测（2026-11-28，zcode.z.ai/api/v1/zcode-plan/anthropic/v1/messages）：
+//   X-ZCode-App-Version 与 User-Agent 里的版本任一处报三段 → 3.14.3 = HTTP 200 空信封
+//   （{"code":0,"msg":"","logid"}，无任何内容帧，客户端只会报 StreamNoEventsError）；
+//   4.0.0 = 405 code 3012 硬拒。报四段 build 版本（= 客户端 exe 的 PE ProductVersion，
+//   4.0.0.10870）或不发版本头（UA 用客户端内置兜底 ZCode/unknown）→ 真 SSE。
+//   billing 链不受此限：带 X-Device-Mid 时三段/四段都通（3001 是缺 mid，不是版本）。
+// 注册表 DisplayVersion 只有三段（4.0.0），发出去就是 3012——所以这里只认 exe 的
+// PE 四段版本，探不到就整体不发版本头，绝不回退任何写死的三段值。
+let planVersionBox = null; // { v: string|null }；null box = 未解析
+let planVersionPromise = null;
+let planVersionProbe = null; // 测试注入：async (exePath) => 版本串（空串 = 读不到）
+
+function planExeCandidates() {
+  if (process.platform !== 'win32') return [];
+  const out = [];
+  if (process.env.LOCALAPPDATA) out.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'ZCode', 'ZCode.exe'));
+  if (process.env.ProgramFiles) out.push(path.join(process.env.ProgramFiles, 'ZCode', 'ZCode.exe'));
+  return out;
+}
+
+function powershellProductVersion(exe) {
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-Command', `(Get-Item -LiteralPath "${exe}").VersionInfo.ProductVersion`],
+      { encoding: 'utf8', windowsHide: true, timeout: 10000, maxBuffer: 1024 * 1024 },
+      (err, stdout) => resolve(err ? '' : String(stdout).trim()));
+  });
+}
+
+async function detectPlanBuildVersion() {
+  const read = planVersionProbe || powershellProductVersion;
+  for (const exe of planExeCandidates()) {
+    let v = '';
+    try { v = await read(exe); } catch { v = ''; }
+    // 只认四段 build 版本；三段（注册表形态）绝不外发——上游见三段 4.x 直接 3012
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(String(v).trim())) return String(v).trim();
+  }
+  return null;
+}
+
+/** plan 补全指纹版本：exe PE 四段版本；探不到返回 null（调用方应省略版本头） */
+export function zcodePlanVersion() {
+  if (planVersionBox) return Promise.resolve(planVersionBox.v);
+  if (!planVersionPromise) {
+    planVersionPromise = detectPlanBuildVersion()
+      .catch(() => null)
+      .then((v) => { planVersionBox = { v: v || null }; return planVersionBox.v; });
+  }
+  return planVersionPromise;
+}
+/** 测试用：重置 plan 版本缓存（传 undefined 回到未解析态；传值/null 直接定死） */
+export function _resetPlanVersionCache(v) { planVersionBox = v === undefined ? null : { v: v || null }; planVersionPromise = null; }
+/** 测试用：注入 PE 版本读取器（代替 PowerShell 探测） */
+export function _setPlanVersionProbeForTests(fn) { planVersionProbe = typeof fn === 'function' ? fn : null; }
 
 // ── HTTP 出口：直连优先 / 代理优先（可切换），任一路成功即返回 ──
 // 代理地址：优先用面板里保存的 proxyUrl（zcode-net.json，0600），没有则退回 HTTPS_PROXY 环境变量
@@ -177,15 +233,54 @@ export function setClaimWindowMin(v) {
 // 而不是每天手动点一次「保存并启用」。计划本身落 zcode-net.json（0600），重启后仍生效。
 // 防重跑：lastRunDay 记业务日（本地日历日），一天只触发一次；手动停用不受影响——
 // 计划到点会重新拉起窗口，用户手动关掉的是「这一轮」，第二天计划照常。
+// 按周几排（2026-11-22 用户口径）：周末集成在 WEEKEND BUILD 活动里不用排，工作日每天
+// 一刻——周一~周四 20:00、周五 22:00。dailyPlanWeek[0..6] = 周一..周日，null = 该日不排；
+// 老配置（只有 dailyPlanHour/Minute）迁移为七天同刻，行为不变。
 
-/** 每日计划配置。hour 0–23（默认 8），minute 0–59（默认 0）；enabled 默认关 */
+/** 'H:MM'/'HH:MM' → 当日分钟数；空/非法 → null */
+export function weekSlotMinutes(t) {
+  if (t === null || t === undefined || t === '') return null;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(t).trim());
+  if (!m) return null;
+  const h = Number(m[1]), min = Number(m[2]);
+  if (h > 23 || min > 59) return null;
+  return h * 60 + min;
+}
+
+const fmtSlot = (min) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+
+/** 周计划下一次触发时刻（纯函数，测试可直接驱动）：从 startMs 起往后扫 8 天，
+ *  week[0..6] = 周一..周日 的 'HH:MM'（null = 该日不排）。只返回严格未来的槽位
+ *  （今天已过点的不算——补跑由时钟的 1h 钳制唤醒 + due 判定兜住，见 checkin.js）。
+ *  七天全没排 → null。 */
+export function nextWeeklyPlanRunAt(startMs, week) {
+  const d = new Date(startMs);
+  for (let k = 0; k < 8; k++) {
+    const day = new Date(d.getFullYear(), d.getMonth(), d.getDate() + k);
+    const min = weekSlotMinutes(week?.[(day.getDay() + 6) % 7]);   // JS getDay 周日=0，week 按周一=0
+    if (min === null) continue;
+    const at = day.getTime() + min * 60_000;
+    if (at >= startMs) return at;
+  }
+  return null;
+}
+
+/** 每日计划配置。hour/minute 是 legacy 字段（0–23 / 0–59，默认 8:00）——仅作老版本
+ *  回读兼容与「未设 week 时」的七天同刻迁移源；enabled 默认关 */
 export function dailyClaimPlan() {
   const p = netPref();
   const hour = Number.isFinite(p.dailyPlanHour) && p.dailyPlanHour >= 0 && p.dailyPlanHour <= 23 ? p.dailyPlanHour : 8;
   const minute = Number.isFinite(p.dailyPlanMinute) && p.dailyPlanMinute >= 0 && p.dailyPlanMinute <= 59 ? p.dailyPlanMinute : 0;
-  return { enabled: p.dailyPlanEnabled === true, hour, minute, lastRunDay: p.dailyPlanLastDay };
+  const legacy = fmtSlot(hour * 60 + minute);
+  const week = Array.isArray(p.dailyPlanWeek) && p.dailyPlanWeek.length === 7
+    ? p.dailyPlanWeek.map((t) => {
+        const min = weekSlotMinutes(t);
+        return min === null ? null : fmtSlot(min);
+      })
+    : Array(7).fill(legacy);
+  return { enabled: p.dailyPlanEnabled === true, hour, minute, week, lastRunDay: p.dailyPlanLastDay };
 }
-export function setDailyClaimPlan({ enabled, hour, minute } = {}) {
+export function setDailyClaimPlan({ enabled, hour, minute, week } = {}) {
   const cur = dailyClaimPlan();
   let h = cur.hour;
   let m = cur.minute;
@@ -199,11 +294,22 @@ export function setDailyClaimPlan({ enabled, hour, minute } = {}) {
     if (!Number.isFinite(n) || n < 0 || n > 59) throw new Error('计划时间的分钟需在 0–59 之间');
     m = n;
   }
+  let weekOut;
+  if (week !== undefined) {
+    if (!Array.isArray(week) || week.length !== 7) throw new Error('周计划需为 7 项（周一..周日），每项 null 或 HH:MM');
+    weekOut = week.map((t) => {
+      if (t === null || t === '') return null;
+      const min = weekSlotMinutes(t);
+      if (min === null) throw new Error('周计划时间格式需为 HH:MM（00:00–23:59）');
+      return fmtSlot(min);
+    });
+  }
   writeNetPref({
     ...netPref(),
     dailyPlanEnabled: enabled !== undefined ? enabled === true : cur.enabled,
     dailyPlanHour: h,
     dailyPlanMinute: m,
+    ...(weekOut ? { dailyPlanWeek: weekOut } : {}),
     dailyPlanLastDay: cur.lastRunDay,
   });
 }
@@ -251,6 +357,10 @@ function connectTunnel(proxyUrl, target) {
     const req = http.request({ host: p.hostname, port: Number(p.port) || 80, method: 'CONNECT', path: target, headers, timeout: 10000 });
     req.on('connect', (res, socket) => {
       if (res.statusCode !== 200) { socket.destroy(); reject(new Error(`代理隧道失败（CONNECT ${res.statusCode}）`)); return; }
+      // CONNECT 成功到 TLS 接管之间有个无人监听的窗口（await 让出微任务的那一拍）：代理此时
+      // 断链，裸 socket 的 'error' 没有监听者 → 按未捕获异常掀翻进程（issue #72 同族）。
+      // 兜住即可，不吞真实故障：TLS 层的错误仍会在 tlsSocket 上照常抛出给请求方。
+      socket.on('error', () => {});
       resolve(socket);
     });
     req.on('error', reject);
@@ -269,6 +379,26 @@ async function fetchViaProxy(url, { method = 'GET', headers = {}, body = null, t
   if (isHttps) {
     const socket = await connectTunnel(proxy, `${u.hostname}:443`);
     const tlsSocket = tls.connect({ socket, servername: u.hostname });
+    // issue #72 同一函数内的另一处隐患（报告者把 2026-10-05 那次崩溃归到这里）：
+    // tls.connect() 只给底层裸 socket 挂了监听，tlsSocket 自己要到交给 https.request 那一刻
+    // 才有监听者 —— 握手失败若落在这个交接窗口里就按 Unhandled 'error' event 掀翻守护进程。
+    // 常驻空监听封住窗口（PR #73）；再改成 await 握手完成（PR #74）：握手失败按普通请求
+    // 错误抛给调用方（fetchJsonRace 照常回退另一条路），且握手段从此被外部取消管住——
+    // 此前 request 尚未创建，signal 与 timeout 都还没接上，黑洞代理能把整条调用链吊死。
+    // 'error' 是广播语义：req 自己的错误路径照常走，请求该失败还是失败。
+    tlsSocket.on('error', () => {});
+    await new Promise((up, down) => {
+      const off = () => { tlsSocket.removeListener('secureConnect', ok); tlsSocket.removeListener('error', fail); signal?.removeEventListener('abort', onAbort); };
+      const ok = () => { off(); up(); };
+      const fail = (e) => { off(); tlsSocket.destroy(); down(e); };
+      const onAbort = () => fail(Object.assign(new Error('请求已取消'), { name: 'AbortError' }));
+      tlsSocket.once('secureConnect', ok);
+      tlsSocket.once('error', fail);
+      if (signal) {
+        if (signal.aborted) return fail(signal.reason || new Error('请求已取消'));
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
     requestOpts = {
       hostname: u.hostname, port: 443, path: u.pathname + u.search, method,
       headers: { ...headers, Host: u.host }, timeout: timeoutMs,
@@ -294,6 +424,11 @@ async function fetchViaProxy(url, { method = 'GET', headers = {}, body = null, t
       // 流式转发：经代理的响应（含网关 SSE 补全）逐块到达，而不是整包收完才 resolve——
       // 此前代理优先模式下客户端在整个生成期间一个字节都收不到，首 token 超时必然误报
       const pass = new PassThrough();
+      // 必须挂一个 'error' 监听：上游中途掐断时 pass.destroy(err) 会发 'error'（下一 tick），
+      // 调用方若还没开始读 body，就没有监听者，Node 会按 Unhandled 'error' event
+      // 直接把整个守护进程带走（#72：47860 停摆 19 小时）。读 body 的一方仍会从迭代里
+      // 拿到这个错误——pass 已进入 errored 状态，body 读取照常 reject，调用方语义不变。
+      pass.on('error', () => {});
       res.pipe(pass);
       res.on('error', (e) => pass.destroy(e));
       // close 在正常收尾与异常中断时都会触发；complete=false = 没收完就被掐
@@ -551,15 +686,23 @@ const SCREEN_RESOLUTION = '2560x1440';
 /** 从凭据里取遥测用的 user_id（oauth:<provider>:user_info 解密后的 id / user_id） */
 function telemetryUserId(account) {
   const creds = account?.meta?.credentials || {};
-  const secret = defaultSecret(os.homedir());
-  const provider = (safeDecrypt(creds['oauth:active_provider'], secret) || 'zai').trim() || 'zai';
-  const raw = creds[`oauth:${provider}:user_info`];
-  if (typeof raw !== 'string' || !raw) return null;
-  try {
-    const info = JSON.parse(safeDecrypt(raw, secret) || raw);
-    const pick = (k) => { const v = info?.[k]; return typeof v === 'string' && v.trim() ? v.trim() : null; };
-    return pick('id') || pick('user_id') || null;
-  } catch { return null; }
+  const secret = defaultSecret(process.env.ZCODE_HOME || os.homedir());
+  const active = (safeDecrypt(creds['oauth:active_provider'], secret) || '').trim();
+  const candidateProviders = [active, 'zai_cn', 'zai', 'bigmodel'].filter(Boolean);
+  for (const provider of candidateProviders) {
+    const raw = creds[`oauth:${provider}:user_info`];
+    if (typeof raw === 'string' && raw) {
+      try {
+        const info = JSON.parse(safeDecrypt(raw, secret) || raw);
+        const pick = (k) => { const v = info?.[k]; return typeof v === 'string' && v.trim() ? v.trim() : null; };
+        const uid = pick('id') || pick('user_id');
+        if (uid) return uid;
+      } catch {}
+    }
+  }
+  const linked = decryptJsonOpt(creds['oauth:linked_bigmodel'], secret);
+  if (linked?.customerId) return String(linked.customerId);
+  return null;
 }
 
 /**
@@ -673,7 +816,7 @@ const businessOk = (v) => {
 export function candidateTokens(account) {
   const creds = account.meta?.credentials || {};
   const config = account.meta?.config || {};
-  const secret = defaultSecret(os.homedir());
+  const secret = defaultSecret(process.env.ZCODE_HOME || os.homedir());
   const out = [];
   const add = (t) => { if (typeof t === 'string' && t.trim().length > 20 && !out.includes(t)) out.push(t); };
   const providers = Object.entries(config.provider || {})
@@ -684,9 +827,18 @@ export function candidateTokens(account) {
   }
   add(safeDecrypt(creds.zcodejwttoken, secret));
   const active = safeDecrypt(creds['oauth:active_provider'], secret) || 'zai';
-  for (const key of [`oauth:${active}:access_token`, 'oauth:bigmodel:access_token', 'oauth:zai:access_token']) {
+  for (const key of [
+    `oauth:${active}:access_token`,
+    'oauth:zai_cn:access_token',
+    'oauth:bigmodel:access_token',
+    'oauth:zai:access_token',
+  ]) {
     add(safeDecrypt(creds[key], secret));
   }
+  // 支持 linked_bigmodel access_token
+  const linked = decryptJsonOpt(creds['oauth:linked_bigmodel'], secret);
+  if (linked?.accessToken) add(linked.accessToken);
+  if (linked?.access_token) add(linked.access_token);
   return out;
 }
 
@@ -694,7 +846,7 @@ export function candidateTokens(account) {
 function billingTokens(account) {
   const creds = account.meta?.credentials || {};
   const config = account.meta?.config || {};
-  const secret = defaultSecret(os.homedir());
+  const secret = defaultSecret(process.env.ZCODE_HOME || os.homedir());
   const out = [];
   const jwt = safeDecrypt(creds.zcodejwttoken, secret);
   if (jwt && jwt.length > 20) out.push(jwt);
@@ -702,6 +854,8 @@ function billingTokens(account) {
     const k = p?.options?.apiKey;
     if (id.includes('start-plan') && typeof k === 'string' && !k.startsWith('enc:') && k.length > 20 && !out.includes(k)) out.push(k);
   }
+  const zaiCnToken = safeDecrypt(creds['oauth:zai_cn:access_token'], secret);
+  if (zaiCnToken && zaiCnToken.length > 20 && !out.includes(zaiCnToken)) out.push(zaiCnToken);
   return out;
 }
 
@@ -710,6 +864,83 @@ export function claimToken(account) {
   const t = billingTokens(account);
   if (!t.length) throw new Error('账号快照里没有可用的 zcodejwttoken，请在 ZCode 重新登录（或重新本机导入）后再领取');
   return t[0];
+}
+
+/* ── 10Router 连接同步的渠道分流（tenrouterAccounts.js 消费） ──
+ *
+ * 三渠道凭据形状与去向（2026-11-30 定稿，判定依据见任务线）：
+ * - zai_cn（ZCode 4.0 国内）：plan JWT（zcodejwttoken，204 字符 HS256 无 exp，吊销靠
+ *   token_version 换代）→ 10R `zcode-cn` 连接。10R 自家 OAuth 的 accessToken 就是同一枚
+ *   JWT（T-209 真机实测闭环）、反代网关 claimToken 打的也是它——同一凭据同一端点，双边互证。
+ * - zai（Z.ai 国际）：coding-plan API key（"{apiKey}.{secretKey}" 组合键）→ 10R `glm` 连接
+ *   （10R 自家 OAuth 的 accessToken 也是它；业务 JWT / zcode JWT 都不是聊天凭据，10R 拿到
+ *   OAuth token 后还要专门换 key）。key 客户端自己存了两份：config.json 的
+ *   builtin:zai-coding-plan（明文）与 credentials 的 account-provider:coding-plan:*:api-key
+ *   （enc:v1，本机快照实测）。浏览器登录的快照（zcodeAuth.buildCredentials）不落 key——
+ *   缺 key 就跳过，指引重新本机导入补齐。
+ * - bigmodel：10R 没有 bigmodel 账号线的连接类型（glm-cn 是纯 apikey 平台密钥形态，
+ *   OAuth token 不通用），不硬推。
+ *
+ * rt 判定：任何渠道都不外推 refresh token。zai_cn 线上游根本不发 rt（10R T-209 实锤）；
+ * zai 的 oauth:zai:refresh_token 留在凭据罐里，而凭据罐整体不随同步载荷出本机；10R 的
+ * glm/zcode-cn 连接自身也不持有 rt（无 refresh 授权）。plan JWT 换代（用户重登）时 CD 与
+ * 10R 两份同时失效，CD 无 rt 可自愈——所以既不是「rotating rt 全量同步」也不需要
+ * AutoClaw 式定时重推（CD 不会自主刷新 zcode token，凭据只在用户重登/重导入时变化，
+ * 届时手动再同步一次，10R 端按 JWT sub / 同 key 原位更新）。
+ */
+
+/** Z.ai coding-plan API key（组合键 "{apiKey}.{secretKey}"）：config.json 的
+ *  builtin:zai-coding-plan 明文键优先（candidateTokens 同款扫描），credentials 里
+ *  客户端自存的 account-provider:coding-plan:*:api-key（enc:v1）兜底。 */
+function zcodeCodingPlanKey(account, secret, family) {
+  const cfg = account.meta?.config || {};
+  for (const [id, p] of Object.entries(cfg.provider || {})) {
+    const k = p?.options?.apiKey;
+    if (String(id).includes(family) && String(id).includes('coding-plan')
+      && typeof k === 'string' && !k.startsWith('enc:') && /^[^\s]+\.[^\s]+$/.test(k.trim())) {
+      return k.trim();
+    }
+  }
+  const creds = account.meta?.credentials || {};
+  for (const [k, v] of Object.entries(creds)) {
+    if (k.startsWith('account-provider:coding-plan:') && k.includes(family) && k.endsWith(':api-key')) {
+      const t = safeDecrypt(v, secret);
+      if (typeof t === 'string' && /^[^\s]+\.[^\s]+$/.test(t.trim())) return t.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * 同步分流：账号属于哪条 ZCode 渠道、该渠道拿什么凭据推 10R。
+ * @returns {{ channel: 'zai_cn'|'zai'|'bigmodel'|null, token: string|null, reason?: string }}
+ *   token=null 时 reason 说明为何推不得（进同步摘要的跳过原因）。
+ */
+export function zcodeSyncTarget(account) {
+  const creds = account?.meta?.credentials || {};
+  if (!Object.keys(creds).length) {
+    return { channel: null, token: null, reason: '快照里没有 ZCode 凭据（请重新本机导入）' };
+  }
+  const secret = defaultSecret(process.env.ZCODE_HOME || os.homedir());
+  const active = safeDecrypt(creds['oauth:active_provider'], secret) || account.meta?.loginProvider || null;
+  // 判别口径照 zcodeLocal.switchTo：active_provider 与凭据键存在性双路，旧快照没有
+  // loginProvider 字段也能分对渠道（2026-11-30 本机 4 快照实测 2 个缺该字段）
+  const isZaiCn = active === 'zai_cn' || Boolean(creds['oauth:zai_cn:access_token']) || Boolean(creds['oauth:zai_cn:user_info']);
+  const isZai = !isZaiCn && (active === 'zai' || Boolean(creds['oauth:zai:access_token']) || Boolean(creds['oauth:zai:user_info']));
+  if (isZaiCn) {
+    // plan JWT：zcodejwttoken 优先（反代网关同源），oauth:zai_cn:access_token 兜底（billingTokens 同序）
+    for (const key of ['zcodejwttoken', 'oauth:zai_cn:access_token']) {
+      const t = safeDecrypt(creds[key], secret);
+      if (typeof t === 'string' && t.trim().length > 20) return { channel: 'zai_cn', token: t.trim() };
+    }
+    return { channel: 'zai_cn', token: null, reason: '快照里没有可用的 plan JWT（请在 ZCode 重新登录后重新导入）' };
+  }
+  if (isZai) {
+    const key = zcodeCodingPlanKey(account, secret, 'zai');
+    if (key) return { channel: 'zai', token: key };
+    return { channel: 'zai', token: null, reason: '快照里没有 Z.ai coding-plan API key（10R 的 glm 连接只认它；在 ZCode 客户端登录该号后重新本机导入可补齐）' };
+  }
+  return { channel: 'bigmodel', token: null, reason: '10R 暂不支持 bigmodel 账号线（glm-cn 只收平台 API key 形态），不硬推' };
 }
 
 const iso = (ms) => (Number.isFinite(Number(ms)) && Number(ms) > 0 ? new Date(Number(ms)).toISOString() : null);
@@ -755,7 +986,18 @@ export function normalizeBalance(balanceResp) {
   const d = balanceResp?.data || {};
   const epochMs = (v) => iso(Number(v) * (Number(v) < 1e12 ? 1000 : 1));
   const plans = Array.isArray(d.plans) ? d.plans.filter((p) => String(p.status || '').toLowerCase() === 'active') : [];
-  const balanceParts = (Array.isArray(d.balances) ? d.balances : []).map((b) => {
+  // 过期包过滤（2026-11-19 用户实测：已过期的资源包还挂在卡上，有时还配着「已领取」徽章）：
+  // 服务端的 balances 不清理过期行（expire_at 已过仍返 remaining=3亿），直接全量映射会让
+  // 面板展示已失效的额度。expire_at 已过的行丢弃——one_time 包过期即无意义；周期包
+  // （recurring）的 expire_at 是下一轮重置点，不算过期（period_end 语义），不过滤。
+  // 注意 epochMs 返回 ISO 字符串（经 iso() 包装），比较前转数字
+  const expired = (ms) => { if (!ms) return false; const t = new Date(ms).getTime(); return Number.isFinite(t) && t <= Date.now(); };
+  const balanceParts = (Array.isArray(d.balances) ? d.balances : [])
+    .filter((b) => {
+      const exp = epochMs(b.expire_at || 0);
+      return !(expired(exp) && String(b.period || 'one_time').toLowerCase() === 'one_time');
+    })
+    .map((b) => {
     const total = Number(b.total_units);
     const used = Number(b.used_units);
     const remaining = Number(b.remaining_units ?? b.available_units);
@@ -775,6 +1017,11 @@ export function normalizeBalance(balanceResp) {
   const entitlementParts = plans.flatMap((p) =>
     (Array.isArray(p.entitlements) ? p.entitlements : [])
       .filter((e) => e.unit_type === 'token' && Number(e.grant_units) > 0)
+      // 同款过期过滤：one_time 包的 plan.ends_at 已过 = 该活动额度已失效，不再派生展示
+      .filter((e) => {
+        const endsAt = epochMs(p.ends_at);
+        return !(expired(endsAt) && String(e.period || 'one_time').toLowerCase() === 'one_time');
+      })
       .map((e) => {
         const grant = Number(e.grant_units);
         const startsAt = epochMs(e.effective_at || p.starts_at);

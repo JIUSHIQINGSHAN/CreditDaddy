@@ -48,6 +48,12 @@ const serverRoot = app.isPackaged
   ? path.join(process.resourcesPath, 'creditdaddy')
   : path.join(__dirname, '..');
 
+// 服务端模块加载器（模块级）：boot() 与各 IPC 处理器共用同一份，指向 serverRoot 下同一批
+// 文件。此前 boot() 里那份是局部 const，registerAuthWindowIpc 看不到它——1.8.5-test.2 实测
+// open-autoclaw-client 一点就弹「load is not defined」（该处理器要动态加载 autoclawLocal.js
+// 复用服务端的 2.x 安装探测）。
+const loadServerModule = (rel) => import(pathToFileURL(path.join(serverRoot, rel)).href);
+
 // 开发模式使用独立的 userData，避免与已安装版本争抢单实例锁
 if (!app.isPackaged) app.setPath('userData', path.join(app.getPath('appData'), 'CreditDaddy-dev'));
 
@@ -68,7 +74,7 @@ async function boot() {
   app.setAppUserModelId('cn.techysy.creditdaddy');
   Menu.setApplicationMenu(null);
   registerAuthWindowIpc();
-  const load = (rel) => import(pathToFileURL(path.join(serverRoot, rel)).href);
+  const load = loadServerModule;
   // 先装 i18n 与 locale(daemon 起来前的错误框/首屏托盘也用得上):与 daemon 同模块实例
   try {
     I18N = await load('src/i18n.js');
@@ -121,6 +127,21 @@ async function boot() {
     const bindHost = anyLan ? '0.0.0.0' : '127.0.0.1';
     const r = await daemon.startDaemon(PORT, bindHost);
     boundPort = r.port;
+    // 端口漂移感知（2026-11-19 双实例事故结构防线②）：daemon 自探发现端口被旧版本实例
+    // 双服务时会自动 +1 换端口——漂移 = 机器上有旧版 CreditDaddy（npm 全局残留等）在跑。
+    // 静默漂移用户毫无感知（面板看起来一切正常，数据却在被两个版本混写），必须明示。
+    if (r.port !== (Number(PORT) || 47860) && !anyLan) {
+      try {
+        const n = new Notification({
+          title: Tt('CreditDaddy 端口已漂移'),
+          body: Tt('默认端口被占用（疑似旧版本实例仍在运行），面板已改用 {port}。建议卸载旧版（如 npm uninstall -g creditdaddy）后重启。', { port: r.port }),
+          silent: false,
+        });
+        n.on('click', () => { showWin(); });
+        n.show();
+      } catch {}
+      console.warn('[main] 端口漂移：' + r.port + '（默认被占，疑似旧版本实例共存）');
+    }
     // runtime 记录：前台 / 后台 / 桌面 all 都写（P0-3 单实例守护）。桌面壳重启时若旧实例
     // 仍存活，startDaemon 已经在上面把 ALREADY_RUNNING 拉上来了，走这里也不会重复写。
     try {
@@ -136,6 +157,9 @@ async function boot() {
     } catch { buildInfo = null; }
     try { cookieSitesLib = await load('src/cookieSites.js'); } catch { cookieSitesLib = null; }
     checkin.startScheduler();
+    // CrowLLM 钱包 JWT 自动续期（14 分钟一轮，会话槽静默重登）——依赖 cookieSitesLib
+    // 与 daemon 就绪，失败静默（推卡轮快照兜底）
+    startCrowllmAutoRefresh();
     // 面板切语言 → daemon 写 settings.json → 本壳即时重建托盘(同进程 i18n 实例已随 PUT 切走)
     try {
       let localeDebounce = null;
@@ -739,8 +763,13 @@ function zcodePlanCompletion({ captchaCfg, jwt, rawBody, headers = {} }) {
  *    一槽，各自分区互不可见），换号 = 选另一个槽开窗，不再来回清除登录态。落盘位置与
  *    账号库同在用户数据目录（本机自有凭据，同一份 0600 纪律），面板「会话池」可随时抹掉
  *    单个槽。Qoder 专属线不用它。
+ *
+ * browse = true（2026-11-28）：「仅查看页面」形态（邀请/活动页等）——不开收割器、
+ * 窗标题不带「登录」、深链导航交给系统协议处理器而不是伪装成授权完成。persistKey 照旧
+ * 可带（面板浏览入口固定不带），关窗即清的纪律不变。登录链路（browse 缺省 false）
+ * 行为一字不动。
  */
-async function openIncognitoWindow(url, { persistKey } = {}) {
+async function openIncognitoWindow(url, { persistKey, browse = false } = {}) {
   const partition = persistKey ? 'persist:' + persistKey : 'incognito-' + crypto.randomUUID();
   const ses = session.fromPartition(partition);   // 无 persist: 前缀 → 内存态，进程退出即消失
   const isPersist = Boolean(persistKey);
@@ -759,11 +788,13 @@ async function openIncognitoWindow(url, { persistKey } = {}) {
     if (proxy) await ses.setProxy({ proxyRules: proxy, proxyBypassRules: '<local>' }).catch(() => {});
   }
   const authWin = new BrowserWindow({
-    width: 480,
-    height: 720,
+    // 登录窗按 OAuth 页形态取窄高；浏览窗看的是活动/落地页（含图片、表格），给常规网页尺寸
+    width: browse ? 1000 : 480,
+    height: browse ? 760 : 720,
     // 标题区分两种窗（用户可辨，不再靠猜）：持久窗复用已存登录态（可能直接进控制台）、
     // 无痕窗全新会话（必然是登录页）；槽 N≥2 追加「会话 N」——多槽并开时分辨谁的窗。
-    title: Tt(isPersist ? (cookieSlot > 1 ? '登录（会话 {n} · 复用）' : '登录（会话复用）') : '登录（无痕窗口）', { n: cookieSlot }),
+    // 浏览窗（browse）不是登录窗：标题写「页面」，别让人以为在里面登录能被收割。
+    title: browse ? Tt('页面（仅查看）') : Tt(isPersist ? (cookieSlot > 1 ? '登录（会话 {n} · 复用）' : '登录（会话复用）') : '登录（无痕窗口）', { n: cookieSlot }),
     icon: iconPath(),
     autoHideMenuBar: true,
     // 故意不设 parent：Windows 的 owner 级联（electron#26031/#12142）会在子窗销毁时连带
@@ -795,26 +826,109 @@ async function openIncognitoWindow(url, { persistKey } = {}) {
     });
   };
   authWin.setMenuBarVisibility(false);
-  attachContainerCapture(authWin.webContents);
+  // 浏览窗不挂凭据捕获器（密码保存询问/typed 启发式）——「仅查看页面」的语义包含
+  // 「在这里输的密码不会被存进 CreditDaddy」，登录窗才捕获。
+  if (!browse) attachContainerCapture(authWin.webContents);
+  // 浏览窗标题要钉住：Electron 默认让页面 document.title 覆盖构造期的 title，活动页一旦
+  // 设了自己的标题，「页面（仅查看）」就没了——用户又会以为是登录窗。登录窗行为不动。
+  if (browse) {
+    let hostPart = '';
+    try { hostPart = new URL(url).hostname; } catch { /* ignore */ }
+    const browseTitle = Tt('页面（仅查看）') + (hostPart ? ' · ' + hostPart : '');
+    authWin.on('page-title-updated', (e) => e.preventDefault());
+    authWin.setTitle(browseTitle);
+  }
   // river 等 WorkOS 站点：截获 authenticate 响应体里的 token（页面内存读不到）
-  attachAuthTokenSniffer(authWin.webContents, ses);
+  // CrowLLM：15 分钟 JWT 只在 SPA 的 XHR Authorization 头里（无 Cookie、无 storage、
+  // 无刷新端点）——拦 /api/user/* 请求头摘取，storage 同形键交 daemon。
+  // 浏览窗同样跳过这两个嗅探器：「仅查看」= 该窗任何路径都不收割凭据。
+  if (!browse) {
+    attachAuthTokenSniffer(authWin.webContents, ses);
+    attachCrowllmJwtSniffer(authWin.webContents, ses);
+  }
   attachShellContextMenu(authWin);
+  // 设备码流登录完成的最后一跳是 deep link（qwenwork-cn:// / qwenwork://，只有官方客户端
+  // 的协议处理器才认）——授权窗导航过去只会渲染「无法打开页面」错误页，让人误以为登录
+  // 失败（实际 nonce 早已在服务端绑定完成，面板侧 2s 轮询正在收尾）。拦下非 http(s)
+  // 导航，原地换成「授权已完成」提示页。浏览窗例外：它不是授权流程，deep link 必须
+  // 交给系统协议处理器；失败时明确告诉用户「该链接将拉起客户端」，不能伪装授权成功。
+  const authDonePage = () => {
+    authWin.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
+      '<body style="font-family:system-ui,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f6f7f9">'
+      + '<div style="text-align:center"><div style="font-size:44px;color:#16a34a">✓</div>'
+      + '<div style="font-size:15px;color:#333;margin-top:8px">' + Tt('授权已完成，回到 CreditDaddy 即可') + '</div>'
+      + '<div style="font-size:12px;color:#999;margin-top:6px">' + Tt('本窗口可以关闭了') + '</div></div></body>'));
+  };
+  const browseLinkPage = (navUrl, launched) => {
+    const safeUrl = String(navUrl || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    authWin.webContents.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(
+      '<body style="font-family:system-ui,Segoe UI,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f6f7f9">'
+      + '<div style="text-align:center;max-width:380px;padding:24px"><div style="font-size:34px;color:#2563eb">↗</div>'
+      + '<div style="font-size:15px;color:#333;margin-top:8px">' + (launched ? Tt('该链接将拉起客户端') : Tt('该链接指向本地客户端程序，未在允许清单内，没有代为打开')) + '</div>'
+      + '<div style="font-size:12px;color:#777;margin-top:8px;word-break:break-all">' + safeUrl + '</div>'
+      + '<div style="font-size:12px;color:#999;margin-top:10px">' + Tt('本窗口可以关闭了') + '</div></div></body>'));
+  };
+  // 浏览窗允许代拉起的协议 = CD 已接入产品线的自有 deep link scheme。白名单外的非 http(s)
+  // 一律只提示不代开：网页不该借我们的容器窗启动任意系统协议处理器（Windows 上
+  // search-ms: / ms-msdt: 这类 scheme 有真实滥用先例），登录窗不受影响（那边一律走授权完成页）。
+  const BROWSE_SCHEMES = new Set(['autoclaw', 'qwenwork', 'qwenwork-cn', 'zcode', 'mimo', 'catpaw', 'mirasim', 'opencode']);
+  const browseOpenScheme = (target) => {
+    let scheme = '';
+    try { scheme = String(new URL(String(target || '')).protocol || '').replace(/:$/, '').toLowerCase(); } catch { return false; }
+    if (!scheme || !BROWSE_SCHEMES.has(scheme)) return false;
+    try { shell.openExternal(String(target)); return true; } catch { return false; }
+  };
+  authWin.webContents.on('will-navigate', (e, navUrl) => {
+    if (/^https?:/i.test(String(navUrl || ''))) return;
+    e.preventDefault();
+    if (browse) {
+      // 自定义协议（autoclaw:// / qwenwork:// 等）交系统协议处理器拉起客户端；
+      // data:/blob: 不是协议入口，别丢给 shell（Windows 会当成无效路径报错）
+      const launched = /^(data|blob):/i.test(String(navUrl || '')) ? false : browseOpenScheme(navUrl);
+      browseLinkPage(navUrl, launched);
+    } else {
+      authDonePage();
+    }
+  });
   // 同一次登录里网站自己弹的窗口（如第三方账号选择、二次验证）复用同一隐私 session
+  // 浏览窗的非 http(s) 弹窗（autoclaw:// 这类 deep link 按钮常走 window.open）交系统
+  // 协议处理器——deny 掉等于按钮点了没反应，也不能显示「授权已完成」。
   authWin.webContents.setWindowOpenHandler(({ url: subUrl }) => {
     if (String(subUrl).toLowerCase().startsWith('https://')) {
       return { action: 'allow', overrideBrowserWindowOptions: { webPreferences: { session: ses, preload: CONTAINER_PRELOAD, contextIsolation: true, nodeIntegration: false, sandbox: true } } };
     }
+    if (browse && !/^(https?|data|blob):/i.test(String(subUrl || ''))) {
+      browseOpenScheme(subUrl);
+    }
     return { action: 'deny' };
   });
   authWin.webContents.on('did-create-window', (child) => {
-    attachContainerCapture(child.webContents);
+    if (!browse) attachContainerCapture(child.webContents);
     attachShellContextMenu(child);
     guardMainAfterClose(child);   // 站点自弹窗（如授权完成页）同样可能触发级联
+    // 浏览窗自弹窗（下载/跳转客户端按钮常走 target=_blank）同样按浏览语义处理：
+    // 非 http(s) 交给系统协议处理器，不显示「授权已完成」。
+    if (browse) {
+      child.webContents.on('will-navigate', (e, navUrl) => {
+        if (/^https?:/i.test(String(navUrl || ''))) return;
+        e.preventDefault();
+        if (!/^(data|blob):/i.test(String(navUrl || ''))) browseOpenScheme(navUrl);
+      });
+      child.webContents.setWindowOpenHandler(({ url: gUrl }) => (String(gUrl).toLowerCase().startsWith('https://')
+        ? { action: 'allow', overrideBrowserWindowOptions: { webPreferences: { session: ses, preload: CONTAINER_PRELOAD, contextIsolation: true, nodeIntegration: false, sandbox: true } } }
+        : { action: 'deny' }));
+    }
   });
   guardMainAfterClose(authWin);
   // 登录窗口按目标站点登记收割器(#23 通用 cookie 捕获;Qoder 维持专属通道)
   // （cookieSite 已在开窗前计算：捕获窗的出口代理也按它显式设置）
+  // 浏览窗（browse）不收割——「仅查看页面」承诺了在里面登录不会被收割进账号库；
+  // 但关窗即清存储照旧（无痕分区），误登录的会话也不落盘。
   authWin.on('closed', () => {
+    if (browse) {
+      if (!isPersist) ses.clearStorageData().catch(() => {});
+      return;
+    }
     // 清空前抢救会话 Cookie（httpOnly，页面脚本拿不到，只有 session API 能读）。
     // 必须先等收割完成再清存储——两者并发的话 clearStorageData 会抢先抹掉 Cookie，
     // 收割永远是空的（国际版「缺网页会话」长期修不好的根因）。
@@ -867,7 +981,7 @@ async function harvestQoderWebSession(ses) {
     } catch (e) {
       note = '连接失败：' + (e?.cause?.code || e?.message || e);
     }
-    if (note) notify('Qoder', Tt('{kind} 网页会话收割上报失败：{note}', { kind: t.kind, note }));
+    if (note) notify('Qoder', Tt('{kind} 账号会话收割上报失败：{note}', { kind: t.kind, note }));
   }
   if (boundTotal > 0) {
     try { if (win && !win.isDestroyed()) win.webContents.send('qoder-web-session:bound', { bound: boundTotal }); } catch { /* ignore */ }
@@ -875,10 +989,61 @@ async function harvestQoderWebSession(ses) {
 }
 
 /** #23：浏览器隐藏窗探针——同一会话内加载 dashboard,轮询配额标记(绕 Node 的 TLS/UA/CSR 差异) */
+/** CrowLLM 钱包自动续期（B 方案，2026-11-21 用户拍板）：这个 fork 的钱包凭据是
+ *  15 分钟 JWT 且无任何服务端续期路径（无 Cookie 会话/刷新端点/令牌生成/密码登录
+ *  带 Turnstile，全部实测）——唯一自动路 = 每轮用 persist 分区里的 GitHub 会话让
+ *  SPA 静默重跑 OAuth 签发新 JWT。定时器每 14 分钟对每个活跃槽开隐藏窗
+ *  （probeViaHiddenWindow 轮询等 /wallet 渲染 + 嗅探器摘 JWT）→ 走既有 capture
+ *  通道（daemon crowllm 段实时查 /api/user/self 更新账号与快照）→ 下轮推卡自然
+ *  带上。JWT 在推卡间隙过期一次也无妨：快照兜底 + dead 标记，下轮续期即恢复。 */
+async function crowllmAutoRefreshOnce() {
+  const site = cookieSitesLib && typeof cookieSitesLib.getSite === 'function' ? cookieSitesLib.getSite('crowllm') : null;
+  if (!site || !site.probe) return;
+  const key = (daemonMod && typeof daemonMod.getSessionKey === 'function' && daemonMod.getSessionKey()) || (daemonMod && typeof daemonMod.getPanelKey === 'function' ? daemonMod.getPanelKey() : '');
+  let slots = [];
+  try {
+    const r = await fetch('http://127.0.0.1:' + boundPort + '/api/cookie-sites/crowllm/slots', {
+      headers: key ? { 'x-qd-key': key } : {}, signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) return;
+    slots = (await r.json()).slots || [];
+  } catch { return; }   // daemon 未就绪/离线，下轮再试
+  for (const slot of slots) {
+    try {
+      const persistKey = 'cookie-site-crowllm' + (slot > 1 ? '-s' + slot : '');
+      const ses = session.fromPartition('persist:' + persistKey);
+      const html = await probeViaHiddenWindow(ses, site, 25000).catch(() => null);
+      const jwt = ses._crowllmJwt && ses._crowllmJwt.jwt;
+      if (!jwt || !html) continue;   // 会话失效（分区里 GitHub 会话也没了）——推卡轮快照兜底，用户重登即恢复
+      await fetch('http://127.0.0.1:' + boundPort + '/api/cookie-sites/crowllm/capture', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(key ? { 'x-qd-key': key } : {}) },
+        body: JSON.stringify({
+          cookie: '',
+          storage: { 'crowllm:access-jwt': jwt },
+          slot: slot > 1 ? slot : undefined,
+          probeHtml: html,
+        }),
+        signal: AbortSignal.timeout(30000),
+      }).catch(() => {});
+    } catch { /* 单槽失败不拖累其它槽 */ }
+  }
+}
+function startCrowllmAutoRefresh() {
+  if (crowllmRefreshTimer) return;
+  crowllmRefreshTimer = setInterval(() => { crowllmAutoRefreshOnce().catch(() => {}); }, 14 * 60 * 1000);
+  crowllmRefreshTimer.unref?.();
+  setTimeout(() => { crowllmAutoRefreshOnce().catch(() => {}); }, 90 * 1000).unref?.();   // 启动 90 秒后先跑一轮
+}
+let crowllmRefreshTimer = null;
+
 async function probeViaHiddenWindow(ses, site, timeoutMs = 20000) {
   let w = null;
   try {
     w = new BrowserWindow({ show: false, width: 480, height: 640, webPreferences: { session: ses, sandbox: true } });
+    // CrowLLM：隐藏窗渲染 wallet 时 SPA 会静默重跑 OAuth 签发新 JWT（XHR Authorization
+    // 头）——挂嗅探器把最新 JWT 摘到 ses，捕获体一并上送（15 分钟寿命，越新越好）
+    if (site.id === 'crowllm') attachCrowllmJwtSniffer(w.webContents, ses);
     await w.webContents.loadURL(site.probe.url);
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -920,6 +1085,32 @@ function attachAuthTokenSniffer(wc, ses) {
         };
       } catch { /* 非 JSON 响应忽略 */ }
     }).catch(() => { /* 响应体取不到不致命 */ });
+  });
+  try { wc.debugger.sendCommand('Network.enable'); } catch { /* ignore */ }
+}
+
+/** CrowLLM JWT 嗅探（2026-11-21）：钱包端点 /api/user/self 只认登录签发的 15 分钟
+ *  access JWT（Authorization Bearer，iss=new-api）——这个 fork 无 session Cookie、无
+ *  刷新端点、无系统访问令牌、密码登录带 Turnstile，服务端持有式凭据全线不通。唯一出口
+ *  是页面 XHR 的 Authorization 头本身：CDP Network.requestWillBeSent 见 /api/user/*
+ *  请求即摘 Authorization（最新一个），storage 同形键 `crowllm:access-jwt` 交 daemon
+ *  （fetchCrowllmWallet 原样消费）。river 的 attachAuthTokenSniffer 同构，方向相反
+ *  （river 摘响应体、这里摘请求头）。 */
+function attachCrowllmJwtSniffer(wc, ses) {
+  try {
+    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3');
+  } catch { return; }
+  wc.debugger.on('message', (e, method, params) => {
+    if (method !== 'Network.requestWillBeSent') return;
+    const url = String(params?.request?.url || '');
+    if (!/crowllm\.com\/api\/user\//.test(url)) return;
+    const auth = String(params?.request?.headers?.Authorization || params?.request?.headers?.authorization || '');
+    // 三段式 JWT（header.payload.signature）——旧正则 w- 不含点号，只捕到 header 段，
+    // 残缺串送到 daemon 必然 401 NEED_LOGIN（2026-11-21 捕获失败根因）
+    const m = /^Bearer\s+(eyJ[\w-]+\.[\w-]+\.[\w-]+)/.exec(auth);
+    if (!m) return;
+    ses._crowllmJwt = { jwt: m[1], capturedAt: new Date().toISOString() };
+    console.log('[crowllm-sniffer] JWT captured (len ' + m[1].length + ') from ' + url.slice(0, 70));
   });
   try { wc.debugger.sendCommand('Network.enable'); } catch { /* ignore */ }
 }
@@ -991,6 +1182,9 @@ async function harvestCookieSiteSession(ses, site, slot = 1) {
     if (ws.refreshToken) storage['workos:refresh-token'] = ws.refreshToken;
     if (ws.user) storage['workos:user'] = typeof ws.user === 'string' ? ws.user : JSON.stringify(ws.user);
   }
+  // CrowLLM：CDP 嗅探的最新 JWT（15 分钟寿命，越新越好）——storage 同形键交 daemon
+  const cj = ses._crowllmJwt;
+  if (cj && cj.jwt) storage['crowllm:access-jwt'] = cj.jwt;
   const storageCount = Object.values(storage || {}).filter((v) => typeof v === 'string' && v.trim()).length;
   // 先拿浏览器视角 HTML(Node 探测会拿风控/空壳,造成「登录明明成功却报会话无效」)
   const probeHtml = storageSite ? null : await probeViaHiddenWindow(ses, site).catch(() => null);
@@ -1520,6 +1714,7 @@ function attachShellContextMenu(target) {
 }
 
 function registerAuthWindowIpc() {
+  const load = loadServerModule;
   ipcMain.handle('app-restart', () => { restartApp(); return { ok: true }; });
   // 简要更新日志：优先在线拉 GitHub Releases（列表 API 的 body 即发布时从 CHANGELOG 提取的
   // 本版段落，主题行 + 板块标题俱在）——线上改文案免重装立刻可见；抓取失败（离线 / API
@@ -1655,7 +1850,11 @@ function registerAuthWindowIpc() {
     // 槽号语义由构造侧（面板只从 COOKIE_SITES.id 拼 key）保证；这里只拦越权字符。
     const persistKey = opts && typeof opts.persistKey === 'string' && /^cookie-site-[a-z0-9-]+-s[2-6]$|^cookie-site-[a-z0-9-]+$/.test(opts.persistKey)
       ? opts.persistKey : null;
-    try { await openIncognitoWindow(url, { persistKey }); return { ok: true }; }
+    // browse=true：「仅查看页面」（邀请/活动页）。与登录窗的三点区别——标题不写「登录」、
+    // 非 https 深链交系统协议处理器而不是伪装授权完成、不挂任何收割器/凭据捕获。
+    // 只认布尔真值（面板传字面量 true），别的形状一律按登录窗处理。
+    const browse = Boolean(opts && opts.browse === true);
+    try { await openIncognitoWindow(url, { persistKey, browse }); return { ok: true }; }
     catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
   // 「清除已存会话」：抹掉某站点的持久登录分区存储（面板站点行入口；nodeIntegration 关闭，
@@ -1674,6 +1873,18 @@ function registerAuthWindowIpc() {
     try {
       await session.fromPartition('persist:' + persistKey).clearStorageData();
       return { ok: true };
+    } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  });
+  // Google 会话槽状态探针：cookie 罐非空 = 该槽有登录过的痕迹（Google SSO 共享池）。
+  // 只读不写；cookie 数即状态（无账号邮箱可读——accounts.google.com 的身份在 HttpOnly +
+  // 服务端渲染里，不值得为展示去解）。
+  ipcMain.handle('google-slot-state', async (_e, slot) => {
+    const n = Math.trunc(Number(slot));
+    if (!Number.isFinite(n) || n < 1 || n > 6) return { ok: false, error: Tt('无效的槽号') };
+    const key = 'cookie-site-google' + (n > 1 ? '-s' + n : '');
+    try {
+      const cookies = await session.fromPartition('persist:' + key).cookies.get({});
+      return { ok: true, slot: n, cookieCount: cookies.length, hasSession: cookies.length > 0 };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
   // ZCode 页「打开客户端」：优先本机安装路径，退到 zcode:// 协议
@@ -1777,6 +1988,47 @@ function registerAuthWindowIpc() {
       return { ok: false, error: provider === 'qoder-cn' ? Tt('未找到 Qoder 国内版客户端') : Tt('未找到 Qoder 国际版客户端') };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
+  // 千问办公页切换后「打开客户端」：真实 exe 在 <install>\<版本>\ 子目录下（Qoder 的
+  // .qoder-versions 同款设计），版本目录里挑最新——按 semver 段 + 数字 build 后缀比，
+  // 字典序会把 2.9.0 排到 2.10.0 之上
+  ipcMain.handle('open-qwenwork-client', async (_e, provider) => {
+    try {
+      const os = require('node:os');
+      const fs = require('node:fs');
+      const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+      const base = provider === 'qwenwork' ? 'QwenWork' : 'QwenWorkCN';
+      const exeName = base + '.exe';
+      const verCmpDesc = (a, b) => {
+        const [av, ab] = String(a).split('-');
+        const [bv, bb] = String(b).split('-');
+        const xa = av.split('.').map(Number), xb = bv.split('.').map(Number);
+        for (let i = 0; i < Math.max(xa.length, xb.length); i++) {
+          if ((xa[i] || 0) !== (xb[i] || 0)) return (xb[i] || 0) - (xa[i] || 0);
+        }
+        return (Number(bb) || 0) - (Number(ab) || 0);
+      };
+      const cands = [];
+      for (const root of [path.join(local, 'Programs', base), path.join(process.env.ProgramFiles || 'C:\\Program Files', base)]) {
+        let vers = [];
+        try {
+          vers = fs.readdirSync(root, { withFileTypes: true })
+            .filter((e) => e.isDirectory() && /^\d+(\.\d+)*(-\d+)?$/.test(e.name))
+            .map((e) => e.name)
+            .sort(verCmpDesc);
+        } catch {}
+        for (const ver of vers) cands.push(path.join(root, ver, exeName));
+        cands.push(path.join(root, exeName));
+      }
+      for (const cand of cands) {
+        if (process.platform === 'win32' && fs.existsSync(cand)) {
+          const err = await shell.openPath(cand);
+          if (!err) return { ok: true };
+          return { ok: false, error: err };
+        }
+      }
+      return { ok: false, error: provider === 'qwenwork' ? Tt('未找到 QwenWork 国际版客户端') : Tt('未找到 QwenWork 国内版客户端') };
+    } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  });
   // MiniMax Code 页「打开客户端」
   ipcMain.handle('open-minimax-client', async () => {
     try {
@@ -1831,6 +2083,37 @@ function registerAuthWindowIpc() {
         }
       }
       return { ok: false, error: Tt('未找到 DuMate 客户端可执行文件') };
+    } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  });
+  // QuWork（人人租 QurWork）客户端拉起：安装目录 %LOCALAPPDATA%\Programs\QuWork（2026-11-26 真机实测）
+  ipcMain.handle('open-quwork-client', async () => {
+    try {
+      const os = require('node:os');
+      const fs = require('node:fs');
+      const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+      const cands = [
+        path.join(local, 'Programs', 'QuWork', 'QuWork.exe'),
+        'C:\\Program Files\\QuWork\\QuWork.exe',
+        'C:\\Program Files (x86)\\QuWork\\QuWork.exe',
+      ];
+      for (const cand of cands) {
+        if (process.platform === 'win32' && fs.existsSync(cand)) {
+          const err = await shell.openPath(cand);
+          if (!err) return { ok: true };
+          return { ok: false, error: err };
+        }
+      }
+      return { ok: false, error: Tt('未找到 QuWork 客户端可执行文件') };
+    } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  });
+  // 和守护进程共用安装探测：有 2.x 时优先打开 2.x。
+  ipcMain.handle('open-autoclaw-client', async () => {
+    try {
+      const { candidateClientPath } = await load('src/autoclawLocal.js');
+      const exe = candidateClientPath();
+      if (!exe) return { ok: false, error: Tt('未找到 AutoClaw 客户端可执行文件') };
+      const err = await shell.openPath(exe);
+      return err ? { ok: false, error: err } : { ok: true };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
   // WorkBuddy 切号后自动拉起：国内（WorkBuddy）/ 国际（WorkBuddyAI）是两个独立客户端，只拉目标档位

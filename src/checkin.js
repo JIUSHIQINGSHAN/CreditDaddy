@@ -6,7 +6,8 @@
 import { loadAccounts, loadSettings, loadState, withAccounts, withState } from './store.js';
 import { productImpl } from './providers.js';
 import { productOf, PROVIDER_LABEL } from './constants.js';
-import { startUsageSyncScheduler } from './tenrouter.js';
+import { loadConfig as loadTenrouterConfig, startUsageSyncScheduler } from './tenrouter.js';
+import { startAutoclawResyncWatch } from './tenrouterAccounts.js';
 import { refreshContext } from './accounts.js';
 import { zcodeAutoClaim } from './zcodeAutoClaim.js';
 import { traePrimaryIds } from './traeClient.js';
@@ -14,7 +15,7 @@ import { clearQuotaMark } from './zcodeGateway.js';
 import {
   autoClaimEnabled, autoClaimUntil, enableAutoClaimFor, setAutoClaimEnabled,
   claimIntervalMin, claimWindowMin,
-  dailyClaimPlan, markDailyClaimRan,
+  dailyClaimPlan, markDailyClaimRan, weekSlotMinutes, nextWeeklyPlanRunAt,
   warmZcodeAppVersion,
 } from './zcodeClient.js';
 import { warmWorkbuddyClientPath } from './workbuddyLocal.js';
@@ -35,8 +36,9 @@ const ZCODE_FIRST_DELAY_MS = 2 * 60 * 1000;
 // 各产品「业务日」刷新时点（UTC+8）：Qoder 每日 10:00 放出/重置领取资格，其余产品按 00:00。
 // 签到日 = 对应时点起的日历日：dayKey(now, provider) = (now + (8 - 刷新小时)h) 的 UTC 日期
 const DAY_REFRESH_HOUR_UTC8 = { qoder: 10, 'qoder-cn': 10 };
-// 领取日志的积分单位：默认 Credits（Qoder/WorkBuddy 系），网页会话线各自带单位
-const CHECKIN_UNIT = { lingxi: '灵点', doubao: '额度', meoo: '秒悟积分', dumate: '积分' };
+// 领取日志的积分单位：默认 Credits（Qoder/WorkBuddy 系），账号会话线各自带单位
+// （按 provider 取值，双线要各登记一次）
+const CHECKIN_UNIT = { lingxi: '灵点', doubao: '额度', meoo: '秒悟积分', dumate: '积分', quwork: '积分', autoclaw: '积分', 'autoclaw-cn': '积分' };
 
 let timerHandle = null;
 let zcodeTimerHandle = null;
@@ -72,9 +74,11 @@ export async function getSchedulerInfo() {
   };
 }
 
-// ── ZCode 每日定时计划：每天 HH:MM 自动开启一轮「自动领取计划」窗口（issue: 用户要求 8 点定时轮询）──
+// ── ZCode 每日定时计划：按周几排 HH:MM，到点自动开启一轮「自动领取计划」窗口──
 // 与手动「保存并启用」同一条链路（enableZcodeAutoClaimWindow），只是到点自动按下那个按钮。
 // 时钟独立于自动领取开关：即使当前窗口正在运行（或已手动关闭），时钟照走，次日照常触发。
+// 周计划口径（2026-11-22 用户）：ZCode 周末集成在 WEEKEND BUILD 活动里不用排；工作日
+// 每天各一刻（周一~四 20:00、周五 22:00）。week[0..6] = 周一..周日，null = 该日不排。
 let dailyPlanTimerHandle = null;
 let dailyPlanNextAt = null;
 
@@ -84,28 +88,27 @@ function localDayKey(nowMs = Date.now()) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-/** 距今天 HH:MM 的毫秒数（已过则取明天同一时刻） */
+/** 距下一个排定槽位的毫秒数（只扫严格未来的槽位；七天全没排 → null） */
 function msUntilDailyPlanTime(nowMs = Date.now()) {
-  const { hour, minute } = dailyClaimPlan();
-  const d = new Date(nowMs);
-  const target = new Date(d.getFullYear(), d.getMonth(), d.getDate(), hour, minute, 0, 0);
-  if (target.getTime() <= nowMs) target.setDate(target.getDate() + 1);
-  return target.getTime() - nowMs;
+  const at = nextWeeklyPlanRunAt(nowMs, dailyClaimPlan().week);
+  return at === null ? null : at - nowMs;
 }
 
-/** 每日计划下一次实际触发时刻（展示用）：今天未跑且 HH:MM 未到 → 今天到点；
- *  已过点未跑 → 下一次唤醒（≤1h 内补跑）；今天已跑 → 明天同一时刻。
+/** 计划下一次实际触发时刻（展示用）：今天有槽未到点 → 今天到点；
+ *  今天槽已过未跑 → 下一次唤醒（≤1h 内补跑）；今天已跑/今天没排 → 下一个排定日到点。
  *  必须与 setTimeout 的 1h 钳制解耦——2026-11-17 实测：把「下次唤醒」当 nextRunAt
  *  展示，用户设 20:00 面板却显示 13:03，误以为计划没保存、要「保存并启用」才行。 */
 function nextDailyPlanRunAt(nowMs = Date.now()) {
   const plan = dailyClaimPlan();
   const d = new Date(nowMs);
-  const todayTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate(), plan.hour, plan.minute, 0, 0).getTime();
-  if (plan.lastRunDay !== localDayKey(nowMs)) {
+  const todaySlot = weekSlotMinutes(plan.week[(d.getDay() + 6) % 7]);
+  if (plan.lastRunDay !== localDayKey(nowMs) && todaySlot !== null) {
+    const todayTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() + todaySlot * 60_000;
     if (todayTarget > nowMs) return todayTarget;
     return nowMs + 60 * 60 * 1000;   // 已过点未跑：下一次（≤1h）唤醒补跑
   }
-  return todayTarget + 24 * 3600 * 1000;   // 今天已跑：明天同一时刻
+  const tomorrow = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+  return nextWeeklyPlanRunAt(tomorrow, plan.week);   // 今天已跑/没排：下一个排定日
 }
 
 export function zcodeDailyPlanInfo() {
@@ -120,12 +123,17 @@ function clearDailyPlanTimers() {
 }
 
 /** 每日计划时钟：enabled 才排；到点时若本业务日还没跑过 → 拉起一轮窗口并记账。
- *  时刻对不上（比如触发瞬间进程刚起）没关系——下一分钟重排永远兜得住。 */
+ *  时刻对不上（比如触发瞬间进程刚起）没关系——下一分钟重排永远兜得住；
+ *  槽位已过的补跑同理：1h 钳制唤醒后 due 判定（今天有槽且已过点）照样放行。 */
 function syncDailyPlanScheduler() {
   clearDailyPlanTimers();
-  if (!dailyClaimPlan().enabled) return;
-  const delay = Math.min(Math.max(msUntilDailyPlanTime(), 1000), 60 * 60 * 1000);
-  dailyPlanNextAt = new Date(nextDailyPlanRunAt()).toISOString();
+  const plan = dailyClaimPlan();
+  if (!plan.enabled) return;
+  const ms = msUntilDailyPlanTime();
+  if (ms === null) { dailyPlanNextAt = null; return; }   // enabled 但七天全没排：无可触发
+  const delay = Math.min(Math.max(ms, 1000), 60 * 60 * 1000);
+  const nextAt = nextDailyPlanRunAt();
+  dailyPlanNextAt = nextAt === null ? null : new Date(nextAt).toISOString();
   dailyPlanTimerHandle = setTimeout(() => {
     dailyPlanTimerHandle = null;
     dailyPlanNextAt = null;
@@ -133,11 +141,12 @@ function syncDailyPlanScheduler() {
       const plan = dailyClaimPlan();
       const today = localDayKey();
       const now = new Date();
-      const due = now.getHours() === plan.hour || (now.getHours() * 60 + now.getMinutes()) >= plan.hour * 60 + plan.minute;
+      const slotMin = weekSlotMinutes(plan.week[(now.getDay() + 6) % 7]);
+      const due = slotMin !== null && (now.getHours() * 60 + now.getMinutes()) >= slotMin;
       if (due && plan.lastRunDay !== today) {
         markDailyClaimRan(today);
         enableZcodeAutoClaimWindow();
-        logger.info('ZCODE-CLAIM', '每日定时计划 {hh}:{mm} 触发——自动领取窗口已开启（周期 {iv} 分钟，{win}）', { hh: String(plan.hour).padStart(2, '0'), mm: String(plan.minute).padStart(2, '0'), iv: claimIntervalMin(), win: claimWindowMin() > 0 ? '运行 ' + claimWindowMin() + ' 分钟' : '一直运行' });
+        logger.info('ZCODE-CLAIM', '每日定时计划 {hh}:{mm} 触发——自动领取窗口已开启（周期 {iv} 分钟，{win}）', { hh: String(Math.floor(slotMin / 60)).padStart(2, '0'), mm: String(slotMin % 60).padStart(2, '0'), iv: claimIntervalMin(), win: claimWindowMin() > 0 ? '运行 ' + claimWindowMin() + ' 分钟' : '一直运行' });
       }
     } catch (err) {
       logger.warn('ZCODE-CLAIM', '每日定时计划触发失败:{err}', { err: err?.message || err });
@@ -369,11 +378,25 @@ async function runTickInner(opts) {
       }
       results.push(outcome);
       if (outcome.uid && !account.uid) account.uid = outcome.uid;
+      // 领取后余额即时落库（2026-11-20 用户问「这种登录领取的实际完成了吗」）：
+      // meoo 等返回 balanceAfter 的产品，领取成功后快照若停在领取前的捕获时点，
+      // 「今日已领 +2000」与「积分余额 1,990」同框会让人怀疑没到账。随本轮保存一并落盘，
+      // 徽章与余额数字同帧可信。
+      if (Number.isFinite(outcome.balanceAfter) && account.meta && typeof account.meta === 'object') {
+        account.meta = {
+          ...(account.meta || {}),
+          quotaSnapshot: { used: 0, total: outcome.balanceAfter, isCreditBalance: true, at: new Date().toISOString() },
+        };
+      }
       account.lastResult = {
         status: outcome.status,
         message: outcome.error || outcome.message || null,
         amount: outcome.claimedAmount || 0,
         ...(outcome.streakDays !== undefined ? { streakDays: outcome.streakDays + (outcome.status === 'checked-in' ? 1 : 0) } : {}),
+        // 豆包风控（710010702）要落盘：toast 四秒就没了，用户回头再看卡片时必须还能知道
+        // 「是官方临时风控、手动点也点不动、别反复试」，否则会误判成 CD 坏了继续猛点
+        // （2026-11-28 用户反馈）。面板据这两个字段改徽章措辞并把长文案摊在卡片上。
+        ...(outcome.riskBlocked ? { riskBlocked: true, riskBrief: outcome.riskBrief || null } : {}),
         at: new Date().toISOString(),
       };
 
@@ -413,6 +436,11 @@ async function runTickInner(opts) {
         current.lastCheckin = updated.lastCheckin;
         if (updated.lastResult) current.lastResult = updated.lastResult;
         if (updated.uid && !current.uid) current.uid = updated.uid;
+        // 领取后余额快照随轮落盘（见上方 balanceAfter 落库注释）——只拷贝本轮拥有的
+        // 字段，不整份覆盖 meta（本轮开头读到的其余字段可能已被 withAccounts 改新）
+        if (updated.meta?.quotaSnapshot) {
+          current.meta = { ...(current.meta || {}), quotaSnapshot: updated.meta.quotaSnapshot };
+        }
       }
     });
     await withState((fresh) => {
@@ -469,6 +497,9 @@ export async function startScheduler() {
   if (timerHandle) return;
   startUsageSyncScheduler();
   startWebSessionWatch();
+  // AutoClaw 小号 access 自动重推（口径 (a)：rt 留 CD、10R 只拿 access，access 约 24h 过期
+  // 不重推就断供）。只读账号库、绝不打上游，所以不会替桌面客户端那条链做刷新。
+  startAutoclawResyncWatch(loadTenrouterConfig);
   warmZcodeAppVersion();
   // WorkBuddy 自定义安装路径发现（issue #46）：注册表 / 进程探测要起子进程，
   // 只能在这里异步预热一次；detectWorkbuddy 本身保持同步零子进程（1.6.6 白屏教训）。
@@ -503,8 +534,8 @@ export function stopScheduler() {
 }
 
 
-// ── Qoder 网页会话保活监视（10R 联调反馈：三账号 cookie 齐过期才在 10R 卡面发现）──
-// 网页会话 cookie 无法离线续期（必须真浏览器登录），但可以**提前发现**：每日用已存
+// ── Qoder 账号会话保活监视（10R 联调反馈：三账号 cookie 齐过期才在 10R 卡面发现）──
+// 账号会话 cookie 无法离线续期（必须真浏览器登录），但可以**提前发现**：每日用已存
 // cookie 真探测一次（probeWebSession），失效落 meta.qoderWebDead——面板徽章从
 // 「7 天陈旧」升级成「已失效」红色态，导出提示同步点名，不再等 10R 卡面亮红。
 let wsWatchTimer = null;
@@ -537,7 +568,7 @@ export async function runWebSessionWatchTick() {
         else delete hit.meta.qoderWebDead;
         hit.updatedAt = new Date().toISOString();
       });
-      if (dead) logger.warn('WEBSession', '{name} 网页会话已失效（探测接口拒绝）——请重新「浏览器登录」补 cookie', { name: a.name || a.id });
+      if (dead) logger.warn('WEBSession', '{name} 账号会话已失效（探测接口拒绝）——请重新「浏览器登录」补 cookie', { name: a.name || a.id });
     }
   }
 }
@@ -545,7 +576,7 @@ export async function runWebSessionWatchTick() {
 export function startWebSessionWatch() {
   if (wsWatchTimer) return;
   const tick = () => runWebSessionWatchTick().catch((e) =>
-    logger.warn('WEBSession', '网页会话保活监视失败:{err}', { err: e?.message || e }));
+    logger.warn('WEBSession', '账号会话保活监视失败:{err}', { err: e?.message || e }));
   setTimeout(tick, 45 * 1000).unref?.();   // 启动 45 秒后先跑一轮首检
   wsWatchTimer = setInterval(tick, WS_WATCH_INTERVAL_MS);
   wsWatchTimer.unref?.();

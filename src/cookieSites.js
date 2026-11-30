@@ -105,6 +105,43 @@ export const COOKIE_SITES = [
     hint: '登录后自动抓取 UID 与充值余额；推送到 10Router 显示余额卡片。',
   },
   {
+    id: 'crowllm',
+    name: 'CrowLLM',
+    provider: 'crowllm',
+    label: 'CrowLLM',
+    // one-hub/new-api 系中转：钱包额度（含活动赠送）只在登录后的 /api/user/self（quota
+    // 字段，500000 quota = $1），连接的 chat key 读不到（/v1/dashboard/billing/subscription
+    // 恒回假上限 100000000，2026-11-21 实测）——与 tokenharbor/lingxi 同款，凭据只能是
+    // 账号会话 Cookie。登录入口走邀请码池轮换（与 meoo 同口径），未带码回退主链接。
+    loginUrl: 'https://crowllm.com/sign-up',
+    loginUrls: [
+      'https://crowllm.com/sign-up?aff=xGk0',
+      'https://crowllm.com/sign-up?aff=quJ8',
+      'https://crowllm.com/sign-up?aff=tEjJ',
+      'https://crowllm.com/sign-up?aff=6CNM',
+      'https://crowllm.com/sign-up?aff=T9Tu',
+    ],
+    homeUrl: 'https://crowllm.com',
+    cookieUrls: ['https://crowllm.com'],
+    // 凭据现实（2026-11-21 全部实测）：钱包数据端点 /api/user/self 只认登录签发的
+    // 15 分钟 JWT（Authorization Bearer）——无 session Cookie、无刷新端点、无令牌
+    // 生成 UI、密码登录带 Turnstile，服务端自动化全线不通。唯一出路 = 真浏览器：
+    // persist 分区里的 GitHub 会话让 SPA 静默重跑 OAuth → JWT 进页面内存 → 捕获走
+    // **HTML 探针**（隐藏窗渲染 /wallet 等钱包数字出现，DOM 里抽快照）+ **CDP 嗅探**
+    // （desktop 侧拦 XHR 的 Authorization 头拿 JWT，storage 同形键 `crowllm:access-jwt`
+    // 交给 daemon 实时拉 /api/user/self——比 DOM 解析准，身份/余额一并取回）。
+    probe: {
+      url: 'https://crowllm.com/wallet',
+      // 钱包页渲染完成的标记（SPA 静默 OAuth 需要几秒，probeViaHiddenWindow 轮询等）；
+      // 中英 UI 都容。CF challenge 页 / 登录页壳不含这些标记 → 继续轮询或判失效。
+      match: (text) => /可用总数|Total available|赠送额度|Gift/i.test(text),
+    },
+    quota: { fromHtml: parseCrowllmWalletHtml },
+    noReprobe: true,   // 服务端 HTML 探针进 CF 盾——重探必假阴性；续期 = 登录窗静默重跑 OAuth
+    accountName: 'CrowLLM',
+    hint: '登录 crowllm.com（GitHub/Google/Discord/邮箱）后自动抓取钱包余额与赠送额度；GitHub 会话记住后，后续登录窗打开即静默完成。推 10Router 免费额度页出卡，聊天连接仍用 10R 侧的 API key。',
+  },
+  {
     id: 'modelscope',
     name: 'ModelScope 魔搭',
     provider: 'modelscope',
@@ -161,14 +198,14 @@ export const COOKIE_SITES = [
     label: '豆包',
     loginUrl: 'https://www.doubao.com',
     homeUrl: 'https://www.doubao.com',
-    // 探测 = 任务面板数据接口本身（issue #32，2026-10-19/20 实测）：POST detail 带会话 cookie
-    // 返 200 {code:0}，未登录返 200 {code:710012001,"login invalid"}——用 match 判业务码而非 HTTP 状态。
-    // 活动页 UI 有「仅支持电脑版」前端墙，但接口不吃这套（纯 cookie 鉴权，无 a_bogus 签名）。
-    // 最终定位（用户拍板）：豆包 = 纯「快速打开客户端」入口。网页会话 cookie 下 detail
-    // 返回残缺数据（额度恒 0、签到状态不可信），额度可见也做不实——不加会话捕获探测，
-    // 只在面板出示快捷按钮。
-    entryOnly: true,       // 只出「打开豆包」按钮，无会话捕获 / 无探测 / 无账号行
-    hint: '登录后捕获会话，CD 只读展示体验额度与签到状态（+200/天）；签到请在「打开豆包」里手动完成（活动在客户端内，CD 不代签）。凭据只存本机。'
+    localImportOnly: true, // 撤掉无意义的网页版与粘贴捕获，直接提供本机客户端导入
+    // 探测 = 任务面板数据接口本身（issue #32）：POST detail 带会话 cookie
+    // 返 200 {code:0}，未登录返 200 {code:710012001,"login invalid"}。
+    // 本机客户端会话（doubaoLocal 解密）自带合法客户端指纹与完整 session，可稳定通过风控并拿到真实体验额度与签到发放。
+    verify: 'api',
+    cookieUrls: ['https://www.doubao.com', 'https://doubao.com'],
+    accountName: '豆包',
+    hint: '每日自动签到（+200 额度/天）与体验额度监控。支持直接点击右上角「本机导入」（读取解密本机豆包桌面客户端 Session）。',
   },
   {
     id: 'lingxi',
@@ -184,16 +221,24 @@ export const COOKIE_SITES = [
     accountName: 'WPS 灵犀',
     hint: '每日自动签到（+100 灵点，七天一轮第七天 200）+ 推送 10Router 出余额卡。多号分别捕获即分行并存。',
   },
-  // Meoo 秒悟回退网页会话线（1.8.0 实测：OAuth refresh token 单次轮换，与 10R 共享后
+  // Meoo 秒悟回退账号会话线（1.8.0 实测：OAuth refresh token 单次轮换，与 10R 共享后
   // 任一侧轮换即作废另一侧副本——CD 端恒 invalid_token 无法自动续期）。凭据 =
-  // meoo.com 网页会话 Cookie（阿里云 SSO 手机号 + 短信登录后由浏览器写入），
+  // meoo.com 账号会话 Cookie（阿里云 SSO 手机号 + 短信登录后由浏览器写入），
   // 不支持 Meoo CLI 的 OAuth Bearer。会话失效统一 401 / NEED_LOGIN，重新登录捕获即可。
   {
     id: 'meoo',
     name: 'Meoo 秒悟',
     provider: 'meoo',
     label: 'Meoo 秒悟',
+    // 登录窗落地页随机轮换维护者邀请码（同 Loomy/DuMate 邀请码池口径）：新账号经此注册
+    // 即归因到对应码；老账号登录时该参数无副作用。loginUrl 保留为无参回退（siteForLoginUrl
+    // 按前缀匹配，带 inviteCode 的查询串不影响站点识别）。
     loginUrl: 'https://meoo.com',
+    loginUrls: [
+      'https://meoo.com/?inviteCode=Raxntxwk',
+      'https://meoo.com/?inviteCode=ycDdBjLV',
+      'https://meoo.com/?inviteCode=2i2N6e2y',
+    ],
     homeUrl: 'https://meoo.com',
     // 探测 = 权益接口本身（2026-11-13 实测）：带会话 cookie 返 { success:true, data:{ userPointInfo… } }；
     // 未登录 401 { errCode:'NEED_LOGIN' }。身份走 /api/v1/user/me 的 user_id（多号归户）。
@@ -214,7 +259,7 @@ export const COOKIE_SITES = [
     // （from=oa_dumate 标记个人版渠道，登录成功落 console.bce.baidu.com 会话）。
     // 与「本机导入」（本地解密客户端 auth.json）互为两条独立凭据线，凭据同形可互认归户。
     // hideFromWebPage：DuMate 已是完整产品线，登录线入口在其自身页「添加账号 → 网页版」，
-    // 网页会话页不再列出（API 与捕获机制保持全量，cookieSiteCapture 仍走本条目）。
+    // 账号会话页不再列出（API 与捕获机制保持全量，cookieSiteCapture 仍走本条目）。
     loginUrl: 'https://login.bce.baidu.com/?from=oa_dumate&redirect=https%3A%2F%2Fconsole.bce.baidu.com%2F',
     homeUrl: 'https://www.dumate.cn',
     verify: 'api',
@@ -233,6 +278,29 @@ export const COOKIE_SITES = [
 ];
 
 export const getSite = (id) => COOKIE_SITES.find((s) => s.id === id) || null;
+
+/**
+ * CrowLLM 钱包页 DOM → 快照读数。SPA 渲染出的数字是本地化美元串（"$110"、"$1,234.5"），
+ * 「可用总数」= 付费 + 赠送总额、「赠送额度」= earned 拆分（存在才出）。与
+ * /api/user/self 的字段映射（earned_quota/quota）同口径，只是来源从 XHR JSON 换成
+ * DOM 文本——探针窗拿不到 XHR 响应体时的兜底。
+ * @returns {{ used: number, total: number, isCreditBalance: true, giftUsd: number|null } | null}
+ */
+export function parseCrowllmWalletHtml(html) {
+  const text = String(html || '');
+  const money = (re) => {
+    const m = re.exec(text);
+    if (!m) return null;
+    const n = Number(String(m[1]).replace(/[$,]/g, ''));
+    return Number.isFinite(n) ? n : null;
+  };
+  // 主读数：优先「可用总数」，退化到页面上第一个「$N」大额数字（免费目录可用）
+  let total = money(/(?:可用总数|Total available)[\s\S]{0,300}?\$\s*([\d,]+(?:\.\d+)?)/i);
+  if (total === null) total = money(/\$\s*([\d,]{2,}(?:\.\d+)?)/);
+  if (total === null) return null;
+  const gift = money(/(?:赠送额度|Gift)[\s\S]{0,300}?\$\s*([\d,]+(?:\.\d+)?)/i);
+  return { used: 0, total, isCreditBalance: true, giftUsd: gift };
+}
 
 /** 按登录窗口 URL 找到对应站点配置（登录页或其同源首页） */
 export function siteForLoginUrl(url) {

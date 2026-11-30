@@ -7,7 +7,7 @@
  * 也会整体拒绝嵌套结构），所以这里每个 builder 出口前都过一遍 assertScalarOnly。
  *
  * 首批 source（issue #24「建议的首批接线」）：
- *  - `tokenharbor`  ：TH 免费额度网页读数（CD 已捕获的网页会话 → dashboard 解析）；
+ *  - `tokenharbor`  ：TH 免费额度网页读数（CD 已捕获的账号会话 → dashboard 解析）；
  *  - `minimax-free` ：MiniMax Code 免费线算力币/签到额度——挂在 10Router 的 minimax-free 提供商（订阅线 minimax-code 是 10R 自己的直连线，两者不同卡）
  *    路由卡走 CD 本地网关，配额只有 CD 查得到，推数字正好补它的盲区。
  *
@@ -57,7 +57,7 @@ export function snapshotAgeTag(snap) {
  * 是浏览器视角，能过风控；daemon 侧 Node fetch 拿空壳页——所以数字在捕获那一刻就解析入库，
  * 推送不再打网络）。快照过旧（超过 7 天，或 resetAt 已过期——TH 刷新后数字作废）按
  * 「读取失败」计数，全行皆旧时降级为文字状态卡提示重新捕获。
- * @param accounts CD 账号库里已捕获的 tokenharbor 网页会话账号
+ * @param accounts CD 账号库里已捕获的 tokenharbor 账号会话账号
  */
 export function buildTokenHarborPayload(accounts, { now = Date.now() } = {}) {
   const rows = {};
@@ -89,7 +89,7 @@ export function buildTokenHarborPayload(accounts, { now = Date.now() } = {}) {
     payload.plan = 'Free Tier';
     if (failed) payload.label = t('Token Harbor Free（{n} 个会话读取失败）', { n: failed }).slice(0, 100);
   } else {
-    payload.message = t('Token Harbor 网页会话失效或未捕获，请在 CreditDaddy「网页会话」页重新登录捕获');
+    payload.message = t('Token Harbor 账号会话失效或未捕获，请在 CreditDaddy「账号会话」页重新登录捕获');
   }
   assertScalarOnly(payload, 'tokenharbor');
   return payload;
@@ -107,6 +107,45 @@ export function buildMiniMaxAccountSource(account) {
   const rawId = account.uid || account.id || 'default';
   const clean = String(rawId).toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 18);
   return `minimax-free-${clean || 'acc'}`.slice(0, 32);
+}
+
+/** 生成单个 QwenWork（千问办公）账号的外配额卡 source id（双线前缀区分：qwenwork- / qwenwork-cn-） */
+export function buildQwenworkAccountSource(account) {
+  const rawId = account.uid || account.id || 'default';
+  const clean = String(rawId).toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 18);
+  return `${account.provider === 'qwenwork-cn' ? 'qwenwork-cn' : 'qwenwork'}-${clean || 'acc'}`.slice(0, 32);
+}
+
+/**
+ * 组装单个 QwenWork 账号的单卡载荷（crowllm 钱包同款储值余额卡）：
+ * 单行「积分余额」（isCreditBalance 单值卡），plan 带套餐名（个人基础版 / Free）。
+ * quotaData = { remaining, plan } 或 { error }；都缺时出文字状态卡。
+ */
+export function buildQwenworkAccountPayload(account, quotaData) {
+  const source = buildQwenworkAccountSource(account);
+  const label = String(account?.name || account?.uid || 'QwenWork').slice(0, 100);
+  const payload = {
+    provider: account.provider === 'qwenwork-cn' ? 'qwenwork-cn' : 'qwenwork',
+    label,
+    ...(quotaData?.plan ? { plan: String(quotaData.plan).slice(0, 60) } : {}),
+  };
+  const remaining = Number(quotaData?.remaining);
+  if (Number.isFinite(remaining) && !quotaData?.error) {
+    payload.quotas = {
+      credits: {
+        name: '积分余额',
+        used: 0,
+        total: Math.max(remaining, 0) || 0.000001,
+        remainingPercentage: 100,
+        displayRemaining: true,
+        isCreditBalance: true,
+      },
+    };
+  } else {
+    payload.message = quotaData?.error || 'QwenWork 账号额度暂不可查（凭据失效需在 CreditDaddy 重新登录，或网关异常稍后自动重试）';
+  }
+  assertScalarOnly(payload, source);
+  return { source, payload };
 }
 
 /**
@@ -560,6 +599,99 @@ export async function runQuotaPush({ endpoint, key, accounts, fetchImpl, onlySou
       const { payload } = buildLingxiQuotaPayload(a, liveData);
       try {
         assertScalarOnly(payload, source);
+        const r = await pushOne({ endpoint, key, source, payload, fetchImpl, refreshUrl: await rurl(source) });
+        results.push({ source, status: 'ok', entries: r.entries });
+        logger.info('10R', '额度卡已推送：{source}（{n} 行）', { source, n: r.entries ?? (Object.keys(payload.quotas || {}).length || 0) });
+      } catch (e) {
+        results.push({ source, status: 'failed', error: e.message });
+        logger.warn('10R', '额度卡推送失败 {source}:{err}', { source, err: e.message });
+      }
+    }
+  }
+
+  // CrowLLM 钱包余额卡：凭据是登录窗 CDP 嗅探的 15 分钟 JWT（meta.crowllmSession.jwt，
+  // token 字段同存一份）——chat key 读不到钱包（subscription 恒回假上限），服务端持有式
+  // 凭据全线不通（2026-11-21 实测）。JWT 过期 → live 401 → 快照兜底 + dead 标记，用户
+  // 重开一次登录窗（GitHub 会话静默）即恢复。lingxi 同款：live 优先、快照兜底、probeMark。
+  const cwAccounts = (accounts || []).filter((a) => (a.provider === 'crowllm' || a.meta?.cookieSiteId === 'crowllm') && (a.meta?.crowllmSession?.jwt || a.token));
+  if (cwAccounts.length) {
+    const { fetchCrowllmWallet, buildCrowllmQuotaPayload } = await import('./crowllmClient.js');
+    for (const a of cwAccounts) {
+      const { source } = buildCrowllmQuotaPayload(a);
+      if (only && !only.includes(source)) continue;
+      const skipDead = !only && deadSkip(a);
+      let liveData = null;
+      if (skipDead) {
+        liveData = { auth: false, code: 'dead-skip' };
+      } else {
+        try {
+          const jwt = a.meta?.crowllmSession?.jwt || a.token;
+          liveData = await fetchCrowllmWallet(jwt, { fetchImpl });
+          if (liveData.auth) {
+            if (Number.isFinite(liveData.balanceUsd)) {
+              persistLive(a, { quotaSnapshot: { used: 0, total: liveData.balanceUsd, isCreditBalance: true, giftUsd: liveData.giftUsd ?? null, at: new Date().toISOString() } });
+            }
+          } else {
+            liveData = { auth: false };
+          }
+          probeMark(a, liveData.auth, liveData.auth ? null : 'CrowLLM 会话已失效');
+        } catch (err) {
+          liveData = { auth: false };
+          probeMark(a, false, err.message);
+        }
+      }
+      const { payload } = buildCrowllmQuotaPayload(a, liveData);
+      try {
+        assertScalarOnly(payload, source);
+        const r = await pushOne({ endpoint, key, source, payload, fetchImpl, refreshUrl: await rurl(source) });
+        results.push({ source, status: 'ok', entries: r.entries });
+        logger.info('10R', '额度卡已推送：{source}（{n} 行）', { source, n: r.entries ?? (Object.keys(payload.quotas || {}).length || 0) });
+      } catch (e) {
+        results.push({ source, status: 'failed', error: e.message });
+        logger.warn('10R', '额度卡推送失败 {source}:{err}', { source, err: e.message });
+      }
+    }
+  }
+
+  // QwenWork（千问办公双线）积分余额卡：单账号单卡（crowllm 钱包同款储值口径）。
+  // account-context 一次取全（plan 名随卡）；CD 是 qwenwork 配额的唯一出口——10R 对
+  // qwenwork 连接没有原生出卡（provider registry 无 quotaOverview 分支），无双计。
+  const qwAccounts = (accounts || []).filter((a) => (a.provider === 'qwenwork' || a.provider === 'qwenwork-cn') && a.token);
+  if (qwAccounts.length) {
+    const { fetchQuotaUsage } = await import('./qwenworkClient.js');
+    for (const a of qwAccounts) {
+      const { source } = buildQwenworkAccountPayload(a, null);
+      if (only && !only.includes(source)) continue;
+      const skipDead = !only && deadSkip(a);
+      let live = null;           // { remaining, plan }
+      let liveError = null;
+      if (!skipDead) {
+        try {
+          const data = await fetchQuotaUsage(a);
+          live = { remaining: data?.quota?.remaining, plan: data?.plan?.name || null };
+          const rem = Number(live.remaining);
+          if (Number.isFinite(rem)) {
+            persistLive(a, { quotaSnapshot: { used: 0, total: rem, plan: live.plan, isCreditBalance: true, at: new Date().toISOString() } });
+          }
+          probeMark(a, true, null);
+        } catch (err) {
+          liveError = err.message;
+          probeMark(a, false, err.message);
+        }
+      }
+      // 网络抖动 / 5xx / dead 重试窗口不出「暂不可查」空卡——回退最近一次快照保数字
+      //（crowllm 钱包同款口径，本文件头部不变式）；凭据失效（401/403）才交文字状态卡引导重登
+      if (!live) {
+        const snap = a.meta?.quotaSnapshot;
+        const snapTotal = Number(snap?.total);
+        const authDead = /^鉴权失败/.test(liveError || '');
+        if (!authDead && Number.isFinite(snapTotal)) {
+          live = { remaining: snapTotal, plan: snap?.plan || null };
+          liveError = null;
+        }
+      }
+      const { payload } = buildQwenworkAccountPayload(a, live ?? (liveError ? { error: liveError } : null));
+      try {
         const r = await pushOne({ endpoint, key, source, payload, fetchImpl, refreshUrl: await rurl(source) });
         results.push({ source, status: 'ok', entries: r.entries });
         logger.info('10R', '额度卡已推送：{source}（{n} 行）', { source, n: r.entries ?? (Object.keys(payload.quotas || {}).length || 0) });

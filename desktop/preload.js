@@ -18,6 +18,8 @@ contextBridge.exposeInMainWorld('creditdaddy', {
   openAuthWindow: (url, opts) => ipcRenderer.invoke('open-auth-window', String(url || ''), opts),
   /** 抹掉某站点持久登录分区的存储（「清除已存会话」）@returns {Promise<{ok: boolean, error?: string}>} */
   clearCookieSiteSession: (persistKey) => ipcRenderer.invoke('clear-cookie-site-session', String(persistKey || '')),
+  /** Google 会话槽状态探针（slot 1-6）：{ ok, cookieCount, hasSession } @returns {Promise<object>} */
+  googleSlotState: (slot) => ipcRenderer.invoke('google-slot-state', Number(slot) || 1),
   /** 打开本机 ZCode 客户端 @returns {Promise<{ok: boolean, error?: string}>} */
   openZcodeClient: () => ipcRenderer.invoke('open-zcode-client'),
   /** 打开本机 mirasim 客户端 @returns {Promise<{ok: boolean, error?: string}>} */
@@ -28,6 +30,8 @@ contextBridge.exposeInMainWorld('creditdaddy', {
   openTraeClient: (variant) => ipcRenderer.invoke('open-trae-client', variant ? String(variant) : undefined),
   /** 打开本机 Qoder 客户端（按渠道：qoder / qoder-cn）@returns {Promise<{ok: boolean, error?: string}>} */
   openQoderClient: (provider) => ipcRenderer.invoke('open-qoder-client', String(provider || 'qoder')),
+  /** 打开本机千问办公客户端（按渠道：qwenwork 国际版 / qwenwork-cn 国内版）@returns {Promise<{ok: boolean, error?: string}>} */
+  openQwenworkClient: (provider) => ipcRenderer.invoke('open-qwenwork-client', String(provider || 'qwenwork-cn')),
   openDoubaoClient: () => ipcRenderer.invoke('open-doubao-client'),
   /** 打开本机 MiniMax Code 客户端 @returns {Promise<{ok: boolean, error?: string}>} */
   openMiniMaxClient: () => ipcRenderer.invoke('open-minimax-client'),
@@ -35,6 +39,10 @@ contextBridge.exposeInMainWorld('creditdaddy', {
   openLoomyClient: () => ipcRenderer.invoke('open-loomy-client'),
   /** 打开本机 DuMate 百度搭子客户端 @returns {Promise<{ok: boolean, error?: string}>} */
   openDuMateClient: () => ipcRenderer.invoke('open-dumate-client'),
+  /** 打开本机 QuWork（人人租 QurWork）客户端 @returns {Promise<{ok: boolean, error?: string}>} */
+  openQuworkClient: () => ipcRenderer.invoke('open-quwork-client'),
+  /** 打开本机 AutoClaw（智谱澳龙）客户端 @returns {Promise<{ok: boolean, error?: string}>} */
+  openAutoclawClient: () => ipcRenderer.invoke('open-autoclaw-client'),
   /** 打开本机 WorkBuddy 客户端（flavor: 'cn' 国内版 WorkBuddy / 'intl' 国际版 WorkBuddyAI）@returns {Promise<{ok: boolean, error?: string}>} */
   openWorkbuddyClient: (flavor) => ipcRenderer.invoke('open-workbuddy-client', String(flavor || 'cn')),
   /** 打开本机 CodeBuddy IDE（flavor: 'cn' 国内版 CodeBuddy CN / 'intl' 国际版 CodeBuddy）@returns {Promise<{ok: boolean, error?: string}>} */
