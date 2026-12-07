@@ -8,8 +8,13 @@
 
 ## [1.8.6] (2026-11-30)
 
-本版主题:**ZCode 账号接入 10Router 连接同步（三渠道分流：国内 plan JWT → zcode-cn / 国际 coding-plan API key → glm / bigmodel 明确跳过不硬推，凭据罐绝不随载荷出本机）+ AutoClaw 额度卡补齐逐包到期 + AutoClaw 邀请码推荐池填码上线（推荐只对国内版账号）+ npm dual-use 双用途声明随每版必带 + CI 矩阵升 Node 22（quwork/tenrouter 沙盒用例要 node:sqlite）**.
-Theme: **ZCode accounts joined the 10Router connection sync (three-channel split: CN plan JWT → zcode-cn / international coding-plan API key → glm / bigmodel explicitly skipped, credential jar never leaves this machine) + AutoClaw quota card per-batch expiry + AutoClaw invite-code recommendation pool (CN accounts only) + npm dual-use contentPolicy & DISCLOSURE shipped with every version + CI matrix upgraded to Node 22**.
+本版主题:**ZCode 账号接入 10Router 连接同步（三渠道分流：国内 plan JWT → zcode-cn / 国际 coding-plan API key → glm / bigmodel 明确跳过不硬推，凭据罐绝不随载荷出本机）+ AutoClaw 额度卡补齐逐包到期 + AutoClaw 邀请码推荐池填码上线（推荐只对国内版账号）+ npm dual-use 双用途声明随每版必带 + CI 矩阵升 Node 22（quwork/tenrouter 沙盒用例要 node:sqlite）+ 更新静默下载开关（桌面版可选关）+ ZCode OS Keyring 同步 spawn 卡死修复 + 邀请池追加第三码并排除本账号自码**.
+Theme: **ZCode accounts joined the 10Router connection sync (three-channel split: CN plan JWT → zcode-cn / international coding-plan API key → glm / bigmodel explicitly skipped, credential jar never leaves this machine) + AutoClaw quota card per-batch expiry + AutoClaw invite-code recommendation pool (CN accounts only) + npm dual-use contentPolicy & DISCLOSURE shipped with every version + CI matrix upgraded to Node 22 + opt-in silent update download (desktop) + the ZCode enc:v2:os keyring synchronous-spawn freeze fixed + invite pool gains a third code with each account's own code excluded from its recommendation**.
+
+- **AutoClaw 邀请推荐池排除本账号自己的码**（2026-11-30 用户截图实锤）：池内三码全部来自维护者自家账号——给某账号开填码弹窗时可能抽中它**自己的码**，用户照抄必被上游拒（自绑必拒 400001）；原预填守卫只挡设置预填，没挡池推荐这条路。现在推荐前先按 acInviteCode 大小写不敏感排除本账号自码（acInviteCode 开过「我的邀请码」弹窗即有值，拿不到时按现状推、预填守卫兜底）。回归用例改钉新形状 + 自码排除双断言，反向验证过（摘守卫必红）。
+- **更新静默下载开关（桌面版）**：设置新增 `updateSilentDownload`（默认开，维持现状）。关掉后检测到新版只提示、不再自动下载——更新窗出现「下载并安装」主按钮，点按才触发 `downloadUpdate()`（下载中按钮显示「稍后」而非「取消」：无中断 API，不误导）；壳每次检查前读设置写 `autoUpdater.autoDownload`，改动即时生效无需重启；面板设置→通用开关仅桌面版显示（纯浏览器/NAS 无自更新通道）。回归：`test/desktop-update-silent.test.js` 6 用例（daemon 读写/面板门禁/壳实时读盘/通知不动手/主按钮真下载/兜底按现状；正式定版时补写并反向验证——原提交说明自称带此文件但实际漏提交，出包时抓到）。
+- **ZCode enc:v2:os 密钥同步 spawn 卡死修复（2026-11-30 事故）**：`resolveOsKey` 的 PowerShell CredRead 回退此前用 `execFileSync` 同步跑——daemon 在 Electron 壳内，原生 keyring 模块缺失的机器上一触发 ZCode 凭据解密（导入 / 切换 / 状态轮询 / 网关轮换 / 10R 同步）就把主进程冻成「未响应」。现在同步路径**绝不 spawn**：只吃缓存/测试注入/原生模块（`@napi-rs/keyring` 是直调 CredReadW 的微秒级系统调用，不受限），未命中返回 null 并 kick 一发后台预取；PowerShell 读取改 `execFile` 异步版（15s 超时），按 account 合流 + 失败 60s 冷却，绝不在 30s 状态轮询里开出 PowerShell 风暴。预取自带门控：凭据文件里没有 `enc:v2:os` 密文就不碰读取器（纯 v1 老环境/测试零开销）。异步入口统一先 `await prefetchOsKey()` 再走同步判定（zcodeClient 五处、daemon 切换/导入路由、10R 同步分流、网关轮转队列、startScheduler 预热），保证首轮解密就有缓存。**回归**：`test/zcode-4.0.test.js` +4 用例（冷缓存同步返回 null 且读取器零调用、v1-only 门控、指纹不匹配拒用、失败冷却只重试一次），全量 689/689 串行通过。
+
 
 - **ZCode 账号接入 10Router 连接同步（三渠道分流）**：映射表补 `zcode: 'zcode-cn'`（2026-11-30 接入），同步流程按 `zcodeSyncTarget` 逐账号判渠道——
   - **zai_cn（ZCode 4.0 国内）→ 10R `zcode-cn`**：推 plan JWT（`zcodejwttoken`，与反代网关 claimToken 同源；10R 自家 OAuth 的 accessToken 就是同一枚，T-209 双边互证）。
@@ -27,11 +32,13 @@ Theme: **ZCode accounts joined the 10Router connection sync (three-channel split
   - **签到状态以台账兜底（task 行滞后于自家台账）**：实测台账 01:06 已入账「每日签到」+200 / 「每日签到奖励」+300，而 task-list 的 `daily_signin` 仍 `incomplete`——`fetchAutoclawSigninStatus` 在 done=false 时改查 `GET /agent-assetmgr/api/v1/ledgers_std` 当日 credit 行，`description` 精确等值「每日签到」（连签加成行是另一笔，前缀匹配会双触发）即单向翻正；台账只见历史，无行 ≠ 未签，反向永不成立。自动领取职能零改动。
   - 回归：`test/autoclaw.test.js` +5 用例（同日并格与残差行 / 覆盖全数不出残差 / 读不到回落分类 / 端点失败不拖垮卡 / 台账兜底翻正与连签行不算本体），autoclaw 62/62。
 - **AutoClaw 邀请码推荐池填码上线：推荐只对国内版账号**（维护者两码进池，2026-11-29）：
-  - **推荐池填入两个国内版码**（CN5RTLJH / LNMNWWWW）：填邀请码弹窗随机推荐一个、消耗均摊（口径照 Loomy）。⚠ 上游限 15 人、30 天内有效——名额满了要退役换码（参考 Loomy 池 8YZCH5 17/20 将满退役的先例），别让用户绑一个发不出奖的码。推荐行只对 autoclaw-cn（国内版）账号渲染：intl 是独立账号体系，绑 CN 码只会白吃一次失败，intl 保持通用文案无推荐。
+  - **推荐池填入国内版码**（CN5RTLJH / LNMNWWWW / NNS96PMD，2026-11-30 追加第三码分摊消耗）：填邀请码弹窗随机推荐一个、消耗均摊（口径照 Loomy）。⚠ 上游限 15 人、30 天内有效——名额满了要退役换码（参考 Loomy 池 8YZCH5 17/20 将满退役的先例），别让用户绑一个发不出奖的码。推荐行只对 autoclaw-cn（国内版）账号渲染：intl 是独立账号体系，绑 CN 码只会白吃一次失败，intl 保持通用文案无推荐。
   - **预填口径不变**：面板设置 → 通用里保存的「自己的码」（autoclawInviteDefault）仍是预填主力且不受线别门禁，没配预填才走池子推荐；弹窗文案按来源分两支——设置预填走「默认填入预存的邀请码（可在面板设置 → 通用里修改）」、池子推荐走「推荐使用邀请码（复制到下方即可）」，两侧用例原样钉死。
   - 回归：`test/autoclaw.test.js` +1 例（池非空、码 8 位大写字母数字、CN 门禁、推荐文案与 placeholder 双分支）。
   - **顺修预填保存的误报红错**：设置里保存预填码时值已落盘，但回包落进兜底 400「请求未携带任何设置字段」（952e2583 漏了回包分支），面板点「保存」会弹红错——单独保存预填码现在正确回 200。
 
+
+- **自定义客户端安装目录（通用机制 + 渐进披露）**：客户端装在非常规位置（如 D:\Apps）时全线「本机扫描不到」——「打开客户端」没反应、WorkBuddy 切换被硬拦「未安装」、ZCode 版本指纹失明。新增 settings.clientInstallDirs（产品线 → 安装目录），优先级统一「用户手填 > 注册表自动发现 > 内置候选」，13 线全覆盖（src 侧 detect 家族、桌面壳 12 个 open-*-client、ZCode 网关版本指纹）；daemon 校验目录存在性、保存即刷进程内缓存（detect 全同步只吃缓存）、startScheduler 预热恢复重启。渐进披露（用户口径「自动检测不到再提示才合理」）：设置→通用整块默认隐藏，只有已配置过或点过入口才出现；入口挂在各产品页「客户端：未安装」处与「添加账号」扫描空结果处，点击直达设置并定位该线；列表默认只列「有账号且扫不到」∪ 已配置线，其余收进「显示全部产品线」。回归：`test/clientDirs.test.js` 11 用例（清洗/缓存/候选/校验/loomy 行为代表/trae 变体交叉钉/daemon 静态钉/面板渐进披露钉/壳全覆盖/启动预热），四语词典 +12 条；串行 706/706。
 
 ## [1.8.5] (2026-11-27)
 
