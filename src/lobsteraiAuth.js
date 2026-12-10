@@ -21,6 +21,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { t } from './i18n.js';
+import { renderAuthCallbackPage } from './authCallbackPage.js';
 import {
   LOBSTERAI_PORTAL_LOGIN_URL, LOBSTERAI_CALLBACK_PATH,
   parseLobsteraiCallback, exchangeLobsteraiCode, lobsteraiLoginToAccount,
@@ -53,10 +54,6 @@ export function buildLobsteraiLoginUrl({ port, state, base = LOBSTERAI_PORTAL_LO
   return u.toString();
 }
 
-const DONE_HTML = '<!doctype html><meta charset="utf-8"><title>LobsterAI</title>'
-  + '<body style="font-family:sans-serif;padding:40px;text-align:center">'
-  + '<h2>LobsterAI ✓</h2><p>CreditDaddy received the sign-in. You can close this page.</p></body>';
-
 function startCallbackServer(session) {
   return http.createServer((req, res) => {
     let url;
@@ -70,10 +67,29 @@ function startCallbackServer(session) {
       return;
     }
     // 只认本次会话 state：挡住本机其它页面/浏览器抢先拿乱填的 code 投毒（与粘贴兜底同口径）
-    if (info.state !== session.state) { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('state mismatch'); return; }
+    if (info.state !== session.state) {
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(renderAuthCallbackPage({
+        pageTitle: 'LobsterAI',
+        heading: t('授权请求校验失败'),
+        body: t('请回到 CreditDaddy 重新发起登录。'),
+        ok: false,
+      }));
+      return;
+    }
     if (!session.result) session.result = { ...info, via: 'listener' };
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(DONE_HTML);
+    if (info.error) {
+      res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(renderAuthCallbackPage({
+        pageTitle: 'LobsterAI',
+        heading: t('未完成授权'),
+        body: t('你可以关闭此页面。'),
+        ok: false,
+      }));
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(renderAuthCallbackPage({ pageTitle: 'LobsterAI' }));
+    }
     setTimeout(() => { try { session.server.close(); } catch {} }, 200);
   });
 }
@@ -142,11 +158,17 @@ export async function pollLobsteraiLogin(data, { fetchImpl = null } = {}) {
     return { status: 'pending' };
   }
   const info = session.result;
-  sessions.delete(data.loginId);
-  try { session.server?.close(); } catch {}
-  if (info.error) throw new Error(t('LobsterAI 授权被拒绝：{err}', { err: info.error }));
-  if (info.state !== session.state) throw new Error(t('回调里的 state 与本次登录不匹配：请粘贴本次登录跳转后的地址'));
+  const destroy = () => {
+    sessions.delete(data.loginId);
+    try { session.server?.close(); } catch {}
+  };
+  if (info.error) { destroy(); throw new Error(t('LobsterAI 授权被拒绝：{err}', { err: info.error })); }
+  if (info.state !== session.state) { destroy(); throw new Error(t('回调里的 state 与本次登录不匹配：请粘贴本次登录跳转后的地址')); }
+  // 换票成功后才销毁会话：授权码一次性，换票因网络抖动抛错时留着它，下一次轮询还能拿
+  // 同一个码重试（此前先删后换，一次抖动就得整轮重来）。终态失败（被拒绝 / state 不匹配）
+  // 照旧立即销毁。会话超时仍由 gcSessions 兜底。
   const tokens = await exchangeLobsteraiCode(info.code, { fetchImpl });
+  destroy();
   return { status: 'ok', input: lobsteraiLoginToAccount(tokens) };
 }
 

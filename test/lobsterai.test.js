@@ -127,20 +127,59 @@ test('粘贴兜底：格式错 / state 不符同步报错；正确地址 → pol
   await assert.rejects(A.pollLobsteraiLogin({ loginId }), /会话不存在/);   // 一次性
 });
 
+test('换票失败不销毁会话：网络抖动后下一次轮询拿同一个授权码重试成功', async () => {
+  const start = await A.startLobsteraiLogin('lobsterai', { listen: false });
+  const { loginId } = start.data;
+  const state = new URLSearchParams(new URL(start.url).hash.split('?')[1]).get('state');
+  A.submitLobsteraiCallback(loginId, `http://127.0.0.1:1/auth/callback?code=c-retry&state=${state}`);
+  let calls = 0;
+  const f = mockFetch({
+    '/api/auth/exchange': (url, init) => {
+      calls++;
+      assert.deepEqual(JSON.parse(init.body), { authCode: 'c-retry' }, '重试必须还是同一个授权码');
+      if (calls === 1) throw new TypeError('fetch failed');   // 第一次换票网络抖动
+      return ok({ accessToken: freshAccess('u-retry'), refreshToken: 'rt-retry', user: { userId: 'u-retry', nickname: '重试用户', accountMode: 'personal' } });
+    },
+  });
+  await assert.rejects(A.pollLobsteraiLogin({ loginId }, { fetchImpl: f }), /服务器连不上/);
+  const r = await A.pollLobsteraiLogin({ loginId }, { fetchImpl: f });
+  assert.equal(r.status, 'ok');
+  assert.equal(r.input.uid, 'u-retry');
+  assert.equal(calls, 2);
+  await assert.rejects(A.pollLobsteraiLogin({ loginId }), /会话不存在/, '换票成功后才销毁');
+});
+
 test('换票 40102（授权码过期）→ 人话错误，提示重新发起', async () => {
   const f = mockFetch({ '/api/auth/exchange': resp(200, { code: 40102, message: 'invalid auth code' }) });
   await assert.rejects(C.exchangeLobsteraiCode('c-old', { fetchImpl: f }), /授权码无效或已过期/);
 });
 
-test('本机回调监听：浏览器跳回 127.0.0.1:<port>/auth/callback 即完成（同机场景）', async () => {
+test('本机回调监听：浏览器跳回 127.0.0.1:<port>/auth/callback 即完成（同机场景），返回统一 SVG 成功页', async () => {
   const start = await A.startLobsteraiLogin('lobsterai');
   const q = new URLSearchParams(new URL(start.url).hash.split('?')[1]);
   const cb = new URL(q.get('redirect_uri'));
   assert.equal(cb.hostname, '127.0.0.1');
-  const status = await new Promise((resolve, reject) => {
-    http.get(`http://127.0.0.1:${cb.port}/auth/callback?code=c-local&state=${q.get('state')}`, (res) => { res.resume(); resolve(res.statusCode); }).on('error', reject);
+  const getPage = (query) => new Promise((resolve, reject) => {
+    http.get(`http://127.0.0.1:${cb.port}/auth/callback?${query}`, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, contentType: res.headers['content-type'], body }));
+    }).on('error', reject);
   });
-  assert.equal(status, 200);
+  // state 不匹配：回 400 + 警告 SVG 页，不污染 session
+  const bad = await getPage('code=c-evil&state=WRONG');
+  assert.equal(bad.status, 400);
+  assert.match(bad.contentType, /text\/html/);
+  assert.match(bad.body, /<svg[^>]*>[\s\S]*#f59e0b/);
+  assert.match(bad.body, /授权请求校验失败/);
+  // 合法回调：回 200 + 成功 SVG 页（不再出现旧纯文本 LobsterAI ✓）
+  const resp = await getPage(`code=c-local&state=${q.get('state')}`);
+  assert.equal(resp.status, 200);
+  assert.match(resp.contentType, /text\/html/);
+  assert.match(resp.body, /<title>LobsterAI<\/title>/);
+  assert.match(resp.body, /<svg[^>]*>[\s\S]*#22c55e/);
+  assert.match(resp.body, /授权成功/);
+  assert.doesNotMatch(resp.body, /LobsterAI ✓|received the sign-in/);
   const f = mockFetch({ '/api/auth/exchange': ok({ accessToken: freshAccess('u-9'), refreshToken: 'rt-9', user: { userId: 'u-9' } }) });
   const r = await A.pollLobsteraiLogin(start.data, { fetchImpl: f });
   assert.equal(r.status, 'ok');
@@ -429,6 +468,9 @@ test('LobsterAI 挂点：图标三处逐字节一致 + 面板注册齐全', () =
   assert.equal(json.lobsterai, dataUrl);
   assert.equal(png.readUInt32BE(16), 64);
   assert.equal(png.readUInt32BE(20), 64);
+  assert.match(panel, /const LOBSTERAI_INVITE_POOL = \['tjFw3Y', 'k9lGBg'\]/);
+  assert.match(panel, /id="dev-lobsterai-invite-field"/);
+  assert.match(panel, /data-lb-quick-copy/);
 });
 
 // ── 调度器接线：当日已签也不能整轮跳过 LobsterAI，否则当天才挂出的开屏礼永远探不到 ──

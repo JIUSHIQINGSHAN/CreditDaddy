@@ -25,9 +25,10 @@ import { checkinLingxi, fetchLingxiQuota } from './lingxiClient.js';
 import { checkinMeoo, fetchMeooQuota } from './meooClient.js';
 import { checkinDumate, fetchDumateQuota } from './dumateClient.js';
 import { checkinAutoclaw, fetchAutoclawQuotaForAccount, verifyAutoclawAccount } from './autoclawClient.js';
-import { fetchLoomyQuota, verifyLoomyAccount } from './loomyClient.js';
+import { fetchLoomyQuota, verifyLoomyAccount, checkinLoomy } from './loomyClient.js';
 import { fetchUserinfo as fetchQwenworkUserinfo, fetchQuotaUsage as fetchQwenworkQuota } from './qwenworkClient.js';
 import { checkinQuwork, fetchQuworkQuota, verifyQuworkAccount } from './quworkClient.js';
+import { fetchAntigravityQuota, verifyAntigravityAccount } from './antigravityClient.js';
 import { checkinLobsterai, fetchLobsteraiQuotaForAccount, verifyLobsteraiAccount } from './lobsteraiClient.js';
 /** 从 userinfo 响应中挑一个可读的显示名 */
 export function displayNameFrom(ui) {
@@ -338,6 +339,7 @@ const PRODUCTS = {
   },
   loomy: {
     label: '讯飞 Loomy',
+    checkin: (account, ctx) => checkinLoomy(account, ctx),
     quota: (account) => fetchLoomyQuota(account),
     verify: (account) => verifyLoomyAccount(account),
   },
@@ -368,6 +370,13 @@ const PRODUCTS = {
     checkin: (account, ctx) => checkinAutoclaw(account, ctx),
     quota: (account, ctx) => fetchAutoclawQuotaForAccount(account, ctx),
     verify: (account) => verifyAutoclawAccount(account),
+  },
+  // Antigravity（反重力）：独立 Google OAuth 登录，只读额度（5 小时/每周双窗口百分比），
+  // 不签到、不切客户端、不推 10Router——用独立号避开 10R 登录测试导致的封号风险。
+  antigravity: {
+    label: 'Antigravity',
+    quota: (account, ctx) => fetchAntigravityQuota(account, ctx),
+    verify: (account) => verifyAntigravityAccount(account),
   },
   // LobsterAI（有道龙虾，网易有道桌面 Agent）：凭据线 = 浏览器登录（门户 + 127.0.0.1 回调，
   // 跨机时把回调地址粘回面板），CD 自持独立的一对 JWT（access≈30 天 / refresh≈180 天，刷新双轮换）。
